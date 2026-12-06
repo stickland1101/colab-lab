@@ -17,3 +17,9 @@ master.key
 state.json
 *.bak
 *.bak-*
+
+# colab 账号配置（只含 token_file 路径，也绝不入库）
+harness/kaggle-accounts.json
+harness/modelscope-accounts.json
+harness/executor-kaggle.json
+harness/executor-colab.json
