@@ -1,0 +1,372 @@
+From d8ed39cb0850b919875ed3063330b29e8fc252f2 Mon Sep 17 00:00:00 2001
+From: stickland <stickland1101@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 12:02:57 +0000
+Subject: [PATCH] fix(workspace): sync new leases from control-plane newapi
+ tarball
+
+---
+ Dockerfile                             |   5 +-
+ harness/executor_lease.py              |  46 ++++-----
+ reports/workspace-sync-fix-20261126.md | 128 +++++++++++++++++++++++++
+ tests/test_executor_lease.py           |  68 ++++++++++++-
+ 4 files changed, 220 insertions(+), 27 deletions(-)
+ create mode 100644 reports/workspace-sync-fix-20261126.md
+
+diff --git a/Dockerfile b/Dockerfile
+index 530c49e..39bd54c 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -29,9 +29,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
+     PYTHONUNBUFFERED=1 \
+     PIP_NO_CACHE_DIR=1
+ 
+-# rclone 是 vault 备份的外部二进制依赖（不是 pip 包）；curl 供 HEALTHCHECK 用。
++# rclone 是 vault 备份的外部二进制依赖（不是 pip 包）；curl 供 HEALTHCHECK 用；
++# openssh-client 提供 ssh/scp，供运维和远端同步通道使用（镜像里原先没有 ssh）。
+ RUN apt-get update \
+-    && apt-get install -y --no-install-recommends curl ca-certificates bash rclone \
++    && apt-get install -y --no-install-recommends curl ca-certificates bash rclone openssh-client \
+     && rm -rf /var/lib/apt/lists/* \
+     && groupadd -g 1000 colab \
+     && useradd -m -u 1000 -g colab -s /bin/bash colab \
+diff --git a/harness/executor_lease.py b/harness/executor_lease.py
+index ff9a577..b63f5cf 100644
+--- a/harness/executor_lease.py
++++ b/harness/executor_lease.py
+@@ -108,9 +108,10 @@ if PROBE_DEGRADED_AT > PROBE_FAIL_LIMIT:
+ #: 低于 ROTATE_GRACE_S 时停旧建新（单 runtime 槽位，无法双租约并行）。
+ ROTATE_BEFORE_S = 1800
+ ROTATE_GRACE_S = 300
+-#: 三档：新租约就绪后从执行端同步工作目录（执行端才是最新的；控制面滞后）。
+-#: 只同步这几个路径，不含 node_modules。
+-WORKSPACE_EXEC_HOST = "8.219.203.228"
++#: 新租约就绪后从控制面工作目录同步：控制面（~/newapi）才是最新源，
++#: 旧执行端 IP 已解绑，不再作为同步源。admin 容器只读挂载
++#: /home/collin/newapi 后，在这里本地打包下列路径（不含 node_modules）。
++WORKSPACE_SRC_ROOT = "/home/collin"
+ WORKSPACE_PATHS = (
+     "newapi/src",
+     "newapi/tests",
+@@ -235,9 +236,9 @@ class LeaseConfig:
+     #: 到期前轮换阈值（秒）：见 maybe_rotate。
+     rotate_before_s: int = ROTATE_BEFORE_S
+     rotate_grace_s: int = ROTATE_GRACE_S
+-    #: 三档：新租约就绪后从执行端同步工作目录。
++    #: 新租约就绪后从控制面工作目录同步（本地 tar，不需要 ssh/远端执行端）。
+     sync_workspace: bool = True
+-    workspace_exec_host: str = WORKSPACE_EXEC_HOST
++    workspace_src_root: str = WORKSPACE_SRC_ROOT
+     workspace_chunk_chars: int = WORKSPACE_CHUNK_CHARS
+     #: 失败/停止时是否强制 unassign。默认 False，见模块文档。
+     unassign_on_stop: bool = False
+@@ -376,27 +377,26 @@ def default_unassign(token: str, endpoint: str) -> Any:
+     return _runtime().unassign_runtime(token, endpoint)
+ 
+ 
+-def default_workspace_fetch(exec_host: str = WORKSPACE_EXEC_HOST) -> bytes:
+-    """从执行端取工作目录 tarball（gzip）。失败抛异常，由调用方消化。
++def default_workspace_fetch(root: str = WORKSPACE_SRC_ROOT) -> bytes:
++    """从控制面本地工作目录打 tarball（gzip）。失败抛异常，由调用方消化。
+ 
+-    执行端容器里的 /work/newapi 才是最新的；控制面滞后，不能当源。
+-    只取 WORKSPACE_PATHS 点名的路径，不含 node_modules。
++    源是 admin 容器里只读挂载的控制面目录（默认 /home/collin，newapi 在
++    它下面）。不再 ssh 到执行端：那台机器已下线，而且控制面才是最新源。
++    只取 WORKSPACE_PATHS 点名的路径，且排除任意层级的 node_modules。
+     """
++    src_root = Path(root).expanduser()
++    missing = [p for p in WORKSPACE_PATHS if not (src_root / p).exists()]
++    if missing:
++        raise RuntimeError(f"workspace source missing: {', '.join(missing)} under {src_root}")
+     cmd = [
+-        "ssh",
+-        "-o",
+-        "BatchMode=yes",
+-        "-o",
+-        "StrictHostKeyChecking=no",
+-        f"root@{exec_host}",
+-        "docker",
+-        "exec",
+-        "bridge-executor",
+         "tar",
+         "-czf",
+         "-",
+         "-C",
+-        "/work",
++        str(src_root),
++        "--exclude=node_modules",
++        "--exclude=*/node_modules",
++        "--",
+         *WORKSPACE_PATHS,
+     ]
+     r = subprocess.run(cmd, capture_output=True, timeout=WORKSPACE_SYNC_TIMEOUT_S)
+@@ -609,7 +609,7 @@ class LeaseManager:
+         self.execute_code = execute_code or default_execute_code
+         self.unassign = unassign or default_unassign
+         self.workspace_fetch = workspace_fetch or (
+-            lambda: default_workspace_fetch(self.cfg.workspace_exec_host)
++            lambda: default_workspace_fetch(self.cfg.workspace_src_root)
+         )
+         self.now = now or time.time
+         self._lock = threading.RLock()
+@@ -1056,7 +1056,7 @@ class LeaseManager:
+         return refreshing_start_keepalive(self.token_for, account, endpoint)
+ 
+     def sync_workspace(self, lease_id: str) -> bool:
+-        """新租约就绪后：把执行端最新 /work/newapi 推到 Colab runtime。
++        """新租约就绪后：把控制面最新 /home/collin/newapi 推到 Colab runtime。
+ 
+         同步失败返回 False（记日志，不阻塞租约）。分片 base64 经
+         execute_code 写入远端，再解码解压到 /work/newapi。只在 bootstrap
+@@ -1074,7 +1074,7 @@ class LeaseManager:
+             logger.warning(
+                 "workspace_sync_failed lease_id=%s stage=fetch error=%s",
+                 lease_id,
+-                type(exc).__name__,
++                _redact(f"{type(exc).__name__}: {exc}"),
+             )
+             return False
+         b64 = base64.b64encode(blob).decode("ascii")
+@@ -1150,7 +1150,7 @@ class LeaseManager:
+             logger.warning(
+                 "workspace_sync_failed lease_id=%s stage=upload error=%s",
+                 lease_id,
+-                type(exc).__name__,
++                _redact(f"{type(exc).__name__}: {exc}"),
+             )
+             return False
+ 
+diff --git a/reports/workspace-sync-fix-20261126.md b/reports/workspace-sync-fix-20261126.md
+new file mode 100644
+index 0000000..9fd8f32
+--- /dev/null
++++ b/reports/workspace-sync-fix-20261126.md
+@@ -0,0 +1,128 @@
++# 新租约工作区同步修复（2026-11-26）
++
++分支：`colab-lab-workspace-sync-fix-20261126`（从 `main` / `2244b3c` 切出）。
++**只改了工作区同步链路**；rotation / drain / rescue 相关代码一行未动。
++
++## 问题与改法
++
++已确认的两个根因（本次不重复调查）：
++
++1. 旧 `default_workspace_fetch()` 在容器里执行 `subprocess.run(["ssh", ...])`，
++   而 `python:3.11-slim` 镜像里没有 `ssh`，直接 `FileNotFoundError`；
++   2026-11-26 18:54 的日志即
++   `workspace_sync_failed lease_id=056bb4de6bdd stage=fetch error=FileNotFoundError`。
++2. 同步源 `WORKSPACE_EXEC_HOST = 8.219.203.228` 是已解绑的旧执行端，链路已死；
++   控制面 `/home/collin/newapi` 才是最新源（main 5ede693，349M）。
++
++因此把同步源从「远端执行端」改为「控制面本地目录」，用**本地 tar**取代 ssh：
++
++```
++新租约 bootstrap 成功 → active
++  → 后台线程 sync_workspace()（不阻塞租约）
++  → workspace_fetch()：tar -czf - -C /home/collin --exclude=node_modules -- newapi/src ...
++  → base64 分片经 execute_code 写入 Colab kernel
++  → 远端解压到 /work/newapi
++```
++
++选本地 tar + 只读挂载，而不是 bridge 同步通道：改动最少、无额外鉴权/排队依赖，
++且控制面文件在容器里以只读方式出现，打包过程不可能污染源文件。
++
++## 改了哪些文件
++
++| 文件 | 改动 |
++| --- | --- |
++| `Dockerfile` | 在已有的 `apt-get install -y --no-install-recommends curl ca-certificates bash rclone` 同一行加入 `openssh-client`，让镜像里有 `ssh`/`scp`（供运维和远端同步通道用；workspace 同步本身已不依赖 ssh）。 |
++| `harness/executor_lease.py` | 删除死掉的 `WORKSPACE_EXEC_HOST`；新增 `WORKSPACE_SRC_ROOT = "/home/collin"`（`WORKSPACE_PATHS` 不变：`newapi/src`、`newapi/tests`、`newapi/reports`、`newapi/package.json`、`newapi/DESIGN.md`）。`default_workspace_fetch(root=...)` 改为本地 `tar -czf - -C <root>`，排除任意层级 `node_modules`，源缺失/打包失败/空 tarball 都抛带上下文的 `RuntimeError`。`LeaseConfig.workspace_exec_host` 改为 `workspace_src_root`，`LeaseManager` 默认 fetch 用它。`sync_workspace()` 的 fetch/upload 失败日志改为带打码后的异常文本（原来只有类型名）。 |
++| `tests/test_executor_lease.py` | 新增 `WorkspaceFetchTest`：用临时目录造一份控制面风格的 `newapi` 树，验证 gzip tarball 只含 `WORKSPACE_PATHS`、排除顶层/嵌套 `node_modules`、文件内容正确、源缺失时明确报错、manager 默认 fetch 走配置里的本地根目录；并把既有失败用例改成断言 `stage=fetch` 日志含具体错误文本且租约仍 active。 |
++| `reports/workspace-sync-fix-20261126.md` | 本报告。 |
++
++失败语义保持不变：`workspace_fetch()` 抛错时 `sync_workspace()` 记
++`workspace_sync_failed ... stage=fetch error=...` 并返回 `False`；上传/解压失败记
++`stage=upload` 并返回 `False`；`_bootstrap` 只在租约已是 `active` 后通过
++`_spawn(_sync_workspace_worker, ...)` 后台调用，任何同步失败都不会改租约状态。
++`_recover` 不触发同步（同一 runtime，`/work` 仍在）。
++
++## 测试怎么跑的
++
++在 Colab runtime 的独立 worktree（`/work/colab-lab-workspace-sync-fix`，避免与并行会话
++共用工作树互相覆盖）执行：
++
++```console
++$ python3 -m pytest tests/test_executor_lease.py -q
++................................................................ [100%]
++68 passed in 2.88s
++```
++
++其中包含新增的 3 个 `WorkspaceFetchTest` 用例与增强后的失败日志用例；
++`tarball 打包路径` 是真实跑 `tar` + `tarfile` 解包校验，不 mock 打包过程。
++
++补充：全量 `python3 -m pytest -q` 在这个 runtime 里本来就有环境性失败/超时
++（例如 `test_check_optional_deps_reports_status` 因未安装可选依赖
++`mcp_server_colab_exec` 而失败，另有网络相关用例挂住），与本改动无关；本次以
++目标模块 `tests/test_executor_lease.py` 全绿为准。
++
++静态检查：runtime 未安装 `ruff` / `black`，未运行；改动按仓库 line-length=100 约定书写。
++
++## 部署步骤（本次未执行：没有部署、没有重启容器）
++
++1. 在控制面取分支（若 push 成功）：
++   ```bash
++   cd /home/collin/colab-lab
++   git fetch origin
++   git checkout colab-lab-workspace-sync-fix-20261126 && git pull --ff-only
++   ```
++2. 给 admin 容器加一个只读挂载（在 `/home/collin/colab/docker-compose.yml` 的
++   该服务 `volumes:` 里追加一行，保留原有全部挂载）：
++   ```yaml
++   volumes:
++     - /home/collin/newapi:/home/collin/newapi:ro
++   ```
++   容器里只需 `/home/collin/newapi` 可见；`WORKSPACE_SRC_ROOT` 默认是 `/home/collin`。
++3. 重编镜像（新增 `openssh-client` 不会进代码层，必须重新 build）：
++   ```bash
++   cd /home/collin/colab-lab
++   docker build -t colab-lab:local .
++   ```
++   线上若用 `ghcr.io/stickland1101/colab-lab:latest`，按现有发布流程重新打 tag/push。
++4. 重建容器使挂载和镜像生效（会短暂中断 admin）：
++   ```bash
++   cd /home/collin/colab
++   docker compose up -d --force-recreate
++   ```
++5. 验证（不新建租约也能验源）：
++   ```bash
++   docker exec <admin-container> ls /home/collin/newapi/src
++   docker exec <admin-container> python3 -c \
++     "import sys; sys.path.insert(0,'/app/harness'); import executor_lease as e; \
++      b=e.default_workspace_fetch(); print(len(b), b[:2])"
++   ```
++   然后新建一条租约，日志应出现 `workspace_synced lease_id=... bytes=...`，且新租约
++   `/work/newapi` 下有 `src/`、`tests/`、`reports/`、`package.json`、`DESIGN.md`，
++   没有 `node_modules`。
++6. 回滚：恢复旧 compose 挂载、用旧镜像重建容器，并切回原分支；本改动不写租约 state
++   之外的持久化数据，回滚不需要迁移文件。
++
++## 提交 / 推送
++
++提交：分支 `colab-lab-workspace-sync-fix-20261126` 的最新提交
++`fix(workspace): sync new leases from control-plane newapi tarball`
++（从 `2244b3c` 切出；未合 main）。
++
++**push 未完成**：在 Colab runtime 里执行
++`git push -u origin colab-lab-workspace-sync-fix-20261126` 报
++`could not read Username for 'https://github.com'`：runtime 没有任何 GitHub 凭证；
++控制面 bridge 的 `agent` 后端同时返回 503，无法借道控制面执行 push。
++本次没有部署、没有重启容器。提交已导出为
++`/work/colab-lab/reports/workspace-sync-fix-20261126.patch`，请在控制面执行：
++
++```bash
++bridge sync pull /home/collin/colab-lab   # 把 patch 从 runtime 拉回控制面
++cd /home/collin/colab-lab
++git switch -c colab-lab-workspace-sync-fix-20261126 2244b3c
++git am ../reports/workspace-sync-fix-20261126.patch
++git push -u origin colab-lab-workspace-sync-fix-20261126
++```
++
++> 注意：Colab runtime 的 `/work/colab-lab` 被并行会话/bridge auto_push 共用，
++> 本次改动在独立 worktree `/work/colab-lab-workspace-sync-fix` 中完成并提交，
++> 避免被并行会话覆盖。
+diff --git a/tests/test_executor_lease.py b/tests/test_executor_lease.py
+index c0c497d..3d62fb5 100644
+--- a/tests/test_executor_lease.py
++++ b/tests/test_executor_lease.py
+@@ -8,9 +8,11 @@
+ from __future__ import annotations
+ 
+ import importlib
++import io
+ import json
+ import os
+ import sys
++import tarfile
+ import tempfile
+ import threading
+ import time
+@@ -800,9 +802,12 @@ class LeaseManagerTest(unittest.TestCase):
+ 
+     def test_sync_workspace_failure_does_not_break_lease(self):
+         rec = self.mgr.create("primary", async_=False)
+-        self.mgr.workspace_fetch = lambda: (_ for _ in ()).throw(RuntimeError("ssh boom"))
+-        self.assertFalse(self.mgr.sync_workspace(rec["id"]))
++        self.mgr.workspace_fetch = lambda: (_ for _ in ()).throw(RuntimeError("tar boom"))
++        with self.assertLogs(el.logger, level="WARNING") as logs:
++            self.assertFalse(self.mgr.sync_workspace(rec["id"]))
+         self.assertEqual(self.mgr.get(rec["id"])["status"], el.LEASE_ACTIVE)
++        self.assertIn("stage=fetch", logs.output[0])
++        self.assertIn("tar boom", logs.output[0])
+ 
+     def test_bootstrap_spawns_workspace_sync(self):
+         self.cfg.sync_workspace = True
+@@ -936,6 +941,65 @@ class LeaseManagerTest(unittest.TestCase):
+             el.build_bootstrap(el.LeaseConfig(name="bad name"), RELAY_TOKEN)
+ 
+ 
++class WorkspaceFetchTest(unittest.TestCase):
++    """默认 fetch 从控制面本地目录打包：不需要 ssh，也不碰旧执行端。"""
++
++    def _source(self) -> Path:
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        root = Path(tmp.name)
++        for rel in ("newapi/src", "newapi/tests", "newapi/reports"):
++            (root / rel).mkdir(parents=True)
++        (root / "newapi/src/app.py").write_text("print('app')\n")
++        (root / "newapi/tests/test_app.py").write_text("ok\n")
++        (root / "newapi/reports/summary.md").write_text("# report\n")
++        (root / "newapi/package.json").write_text('{"name":"newapi"}\n')
++        (root / "newapi/DESIGN.md").write_text("# design\n")
++        # 任意层级的 node_modules 都不能进 tarball。
++        (root / "newapi/node_modules/big").mkdir(parents=True)
++        (root / "newapi/node_modules/big/index.js").write_text("x" * 1024)
++        (root / "newapi/src/node_modules").mkdir()
++        (root / "newapi/src/node_modules/dep.js").write_text("y" * 1024)
++        return root
++
++    def test_default_fetch_packages_only_workspace_paths(self):
++        root = self._source()
++        blob = el.default_workspace_fetch(str(root))
++        self.assertTrue(blob.startswith(b"\x1f\x8b"), "tarball 必须是 gzip")
++        with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as tf:
++            names = tf.getnames()
++            app = tf.extractfile("newapi/src/app.py").read()
++        self.assertEqual(app, b"print('app')\n")
++        for rel in el.WORKSPACE_PATHS:
++            self.assertTrue(
++                any(n == rel or n.startswith(rel + "/") for n in names),
++                f"tarball 缺少 {rel}: {names}",
++            )
++        self.assertFalse(any("node_modules" in n for n in names), names)
++        self.assertEqual(
++            sorted(n for n in names if n.endswith((".md", ".json", ".py"))),
++            [
++                "newapi/DESIGN.md",
++                "newapi/package.json",
++                "newapi/reports/summary.md",
++                "newapi/src/app.py",
++                "newapi/tests/test_app.py",
++            ],
++        )
++
++    def test_default_fetch_fails_clearly_when_source_missing(self):
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        with self.assertRaisesRegex(RuntimeError, "workspace source missing"):
++            el.default_workspace_fetch(tmp.name)
++
++    def test_manager_default_fetch_uses_configured_local_root(self):
++        root = self._source()
++        cfg = el.LeaseConfig(workspace_src_root=str(root), sync_workspace=False)
++        mgr = el.LeaseManager(sch.StateStore(root / "state.json"), token_for=lambda _: "t", config=cfg)
++        self.assertEqual(mgr.workspace_fetch(), el.default_workspace_fetch(str(root)))
++
++
+ class ProbeEnvTest(unittest.TestCase):
+     """COLAB_LEASE_PROBE_* 环境变量在 import 时读入常量（config.py 接线）。
+ 
+-- 
+2.43.0
+

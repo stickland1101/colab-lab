@@ -45,6 +45,7 @@ import json
 import math
 import os
 import re
+import socket
 import threading
 import time
 import urllib.error
@@ -111,8 +112,22 @@ DEFAULT_BACKENDS: dict[str, tuple[str, int]] = {
     "cozzy1149": ("colab-d", 19005),
 }
 
-#: 自动映射的账号默认预算模板：24h/168h（7d）/8 次启动。
-DEFAULT_ACCOUNT_BUDGET = rot.Budget(max_hours_24h=24.0, max_hours_7d=168.0, max_starts_24h=8)
+#: 自动映射账号的**小时**预算模板：24h / 168h（7d = 24×7）。
+#:
+#: ROOTFIX-L2FIX4：starts 不再写死 8，而是每 tick 按**实际账号数**推导
+#: （``rot.derive_starts_budget``）。这里保留 8 只是 clamp 的下界和
+#: “手动优先”的基准值；真正生效的额度见 ``budget_allocation`` 状态字段。
+DEFAULT_ACCOUNT_HOURS_24H: float = 24.0
+DEFAULT_ACCOUNT_HOURS_7D: float = DEFAULT_ACCOUNT_HOURS_24H * 7.0
+DEFAULT_ACCOUNT_BUDGET = rot.Budget(
+    max_hours_24h=DEFAULT_ACCOUNT_HOURS_24H,
+    max_hours_7d=DEFAULT_ACCOUNT_HOURS_7D,
+    max_starts_24h=rot.STARTS_BUDGET_MIN,
+)
+#: 寿命估计的滚动窗口：24h 内确认死亡的 runtime 样本。
+BUDGET_LIFETIME_WINDOW_S: float = 24 * 3600.0
+#: 为寿命估计最多回读 executor-events 的尾部字节数（大文件不能拖慢 tick）。
+BUDGET_EVENTS_TAIL_BYTES: int = 512 * 1024
 #: 旧通用后端名（bridge 老部署的 ``colab``，单独占 19002）。primary 迁移完成后退役。
 GENERIC_BACKEND = "colab"
 GENERIC_PORT = 19002
@@ -124,6 +139,22 @@ AUTO_PORT_START = 19002
 AUTO_BACKEND_PREFIX = "colab-"
 #: 自动映射文件的 schema 版本。
 MAPPING_VERSION = 1
+#: TCP 端口上限（分配器试到这里还没空就报错，不能无限往上试）。
+MAX_PORT = 65535
+#: rotation.json 顶层 ``reserved_ports`` 的默认值：空集。
+#:
+#: 正常情况靠宿主试绑探测兜底（见 ``probe_port_bindable``）；这个显式保留集
+#: 只用于“端口现在是空的，但永远别分配给它”的场景——例如宿主 nginx stream
+#: 的 Xray 入站（2026-12-02 的 19010 事故），或留给运维手工起的服务。
+DEFAULT_RESERVED_PORTS: tuple[int, ...] = ()
+#: 端口对账的固定复查间隔（秒）。启动首 tick、以及映射文件被改动时立即跑，
+#: 不等这个间隔：文件变化说明分配结果变了，必须马上复核。
+PORT_RECONCILE_INTERVAL_S = 300.0
+#: relay-status.json 的新鲜度上限（秒）。relay 每 5s 刷一次；超过这个年龄
+#: 就当“不可确认”——只告警、绝不据此自动改派端口。
+RELAY_STATUS_MAX_AGE_S = 180.0
+#: relay 状态文件路径覆盖（与 bridge 的 ``BRIDGE_RELAY_STATUS`` 同名同义）。
+RELAY_STATUS_ENV = "BRIDGE_RELAY_STATUS"
 
 #: bring-up 失败退避：第 n 次连续失败等 BACKOFF_SCHEDULE_S[n-1] 秒再试。
 BACKOFF_SCHEDULE_S: tuple[float, ...] = (60.0, 120.0, 240.0, 480.0, 900.0)
@@ -182,6 +213,10 @@ ALERT_REPEAT_LIMITED_KINDS = frozenset(
         "min_serving_unmet",
         "lease_unreachable",
         "primary_port_migration_unverified",
+        # 端口对账：手动映射冲突 / relay-status 不可确认会每轮对账重复报，
+        # 必须限频；自动改派只在真的发生变化时记一次，不必限频。
+        "port_conflict_manual",
+        "port_conflict_unverified",
     }
 )
 #: rotation.json 的 action_history 环形缓冲长度：last_plan 只活一个 tick，
@@ -241,6 +276,25 @@ def default_executor_events_path() -> Path:
     if env:
         return Path(env).expanduser()
     return config.state_dir().parent / "bridge" / EXECUTOR_EVENTS_FILENAME
+
+
+def default_relay_status_path() -> Path:
+    """bridge relay 的状态文件：每个后端端口是否真的在监听、失败原因。
+
+    relay 每 5s 刷一次 ``$XDG_STATE_HOME/bridge/relay-status.json``（默认
+    ``~/.local/state/bridge/relay-status.json``，可用 ``BRIDGE_RELAY_STATUS``
+    覆盖）。端口对账靠它区分两种“试绑失败”：
+
+    * relay **自己**在该端口监听 → 正常（relay-status 里 listen=true），别改派；
+    * 端口被外部进程占着（listen=false，error=address already in use）→ 必须改派。
+
+    文件缺失/损坏/过期时不能猜：只告警不改派（见
+    ``reconcile_mapping_ports`` 的 unverified 分支）。
+    """
+    env = os.environ.get(RELAY_STATUS_ENV)
+    if env:
+        return Path(env).expanduser()
+    return config.state_dir().parent / "bridge" / "relay-status.json"
 
 
 def _parse_event_time(value: Any) -> float | None:
@@ -336,6 +390,101 @@ def make_reachability_provider(
     return _probe
 
 
+def probe_port_bindable(port: int, host: str = PROXY_HOST) -> bool:
+    """宿主上能否绑定 ``host:port``（绑定后立即释放）。True = 空闲可用。
+
+    colab-lab 容器是 host 网络，relay 绑 ``127.0.0.1:<port>``；在同一个地址上
+    试绑就能判断候选端口是否已被别的进程（nginx stream 的 Xray 入站、上一个
+    relay、手工服务）占着。
+
+    **故意不设 ``SO_REUSEADDR``**：Linux 上两个都设了 SO_REUSEADDR 的 socket
+    可以同时 bind 同一个 ``addr:port``（实测连 listen 都能过），那样探测会把
+    “已被占用的端口”误判成空闲——relay 绑上去后流量被撕成两半，比直接拒绝更
+    糟。代价是 TIME_WAIT 残留会被当成占用（最多几十秒），分配器跳过它换下一
+    个即可，宁可保守。
+
+    只 bind 不 listen、不发包：对目标进程零干扰。
+    """
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= MAX_PORT:
+        return False
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind((host, int(port)))
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            sock.close()
+        except OSError:  # pragma: no cover — close 失败不影响结论
+            pass
+
+
+def _addr_port(addr: Any) -> int | None:
+    """从 ``127.0.0.1:19012`` / ``:19012`` 里取端口；解析不出来返回 None。"""
+    if not isinstance(addr, str):
+        return None
+    tail = addr.rsplit(":", 1)[-1].strip()
+    if not tail.isdigit():
+        return None
+    port = int(tail)
+    return port if 1 <= port <= MAX_PORT else None
+
+
+def read_relay_backend_states(
+    path: str | Path | None = None,
+    *,
+    now: float,
+    max_age_s: float = RELAY_STATUS_MAX_AGE_S,
+) -> dict[str, dict[str, Any]] | None:
+    """读 relay-status.json，返回 ``backend → {name,addr,listen,error,failed_at}``。
+
+    **None 表示“不可确认”**（文件缺失/损坏/过期）：调用方只能告警，不能据此
+    改派端口——把正在正常监听的 relay 判成冲突、反复改派，比暂时不改派危险
+    得多。
+
+    同一个 backend 可能出现在多个 group 里（不同 register 端口）；只要其中
+    任意一条在监听就算在监听（合并时 listen=True 优先）。
+    """
+    doc = _read_json(path or default_relay_status_path())
+    if doc is None:
+        return None
+    updated = doc.get("updated")
+    if isinstance(updated, bool) or not isinstance(updated, (int, float)):
+        return None
+    age = float(now) - float(updated)
+    if age > max(0.0, float(max_age_s)) or age < -EXECUTOR_EVENTS_MAX_AGE_S:
+        return None
+    groups = doc.get("groups")
+    if not isinstance(groups, list):
+        return None
+    states: dict[str, dict[str, Any]] = {}
+    for group in groups:
+        if not isinstance(group, dict):
+            continue
+        raw = group.get("backend_states")
+        if not isinstance(raw, list):
+            continue
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            name = item.get("name")
+            if not isinstance(name, str) or not name:
+                continue
+            entry = {
+                "name": name,
+                "addr": str(item.get("addr") or ""),
+                "listen": bool(item.get("listen")),
+                "error": str(item.get("error") or ""),
+                "failed_at": item.get("failed_at"),
+            }
+            prev = states.get(name)
+            if prev is not None and prev["listen"] and not entry["listen"]:
+                continue
+            states[name] = entry
+    return states
+
+
 def _atomic_write_json(path: str | Path, doc: dict[str, Any]) -> None:
     """原子写 0600；失败会抛错，调用方决定是记日志还是让 tick 失败。"""
     target = Path(path).expanduser()
@@ -369,6 +518,10 @@ class AccountConfig:
     backend: str
     port: int
     budget: rot.Budget = field(default_factory=rot.Budget)
+    #: rotation.json 里**显式**写了 ``max_starts_24h``（手动优先，不被动态推导覆盖）。
+    #: 只写了小时预算的账号仍走推导：小时预算是 runtime 时长，starts 是次数，
+    #: 两者口径不同，不能因为写了 24h 就冻结次数。
+    budget_starts_explicit: bool = False
 
 
 def _as_float(doc: dict[str, Any], key: str, default: float, warnings: list[str]) -> float:
@@ -382,8 +535,20 @@ def _as_float(doc: dict[str, Any], key: str, default: float, warnings: list[str]
     return float(raw)
 
 
+def _starts_budget_explicit(raw: Any) -> bool:
+    """账号配置里是否**显式**给了合法的 ``max_starts_24h``（手动优先的判据）。"""
+    if not isinstance(raw, dict):
+        return False
+    value = raw.get("max_starts_24h")
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
 def _as_budget(raw: Any, warnings: list[str], slug: str) -> rot.Budget:
-    """解析账号预算；缺省字段用默认模板（24h/168h/8 次启动）而不是旧 4h/20h/3。"""
+    """解析账号预算；缺省字段用默认模板（24h/168h/starts 下界）而不是旧 4h/20h/3。
+
+    ``max_starts_24h`` 的这一份默认值只是兜底：账号没显式写 starts 时，
+    真实值由 ``_effective_budget`` 按账号数动态推导（手动优先）。
+    """
     if not isinstance(raw, dict):
         return DEFAULT_ACCOUNT_BUDGET
     kwargs: dict[str, Any] = {
@@ -452,6 +617,23 @@ def _parse_pool(raw: Any, warnings: list[str]) -> rot.PoolConfig:
     )
 
 
+def _parse_reserved_ports(raw: Any, warnings: list[str]) -> tuple[int, ...]:
+    """解析 rotation.json 顶层的 ``reserved_ports``（非法项丢弃并告警）。"""
+    if raw is None:
+        return DEFAULT_RESERVED_PORTS
+    if not isinstance(raw, (list, tuple)):
+        warnings.append(f"rotation.json 的 reserved_ports 不是列表（{raw!r}），忽略")
+        return DEFAULT_RESERVED_PORTS
+    out: list[int] = []
+    for item in raw:
+        if isinstance(item, bool) or not isinstance(item, int) or not 1 <= item <= MAX_PORT:
+            warnings.append(f"reserved_ports 里的 {item!r} 不是合法端口号，忽略")
+            continue
+        if item not in out:
+            out.append(int(item))
+    return tuple(sorted(out))
+
+
 def load_rotation_config(
     path: str | Path | None = None,
     *,
@@ -484,6 +666,8 @@ def load_rotation_config(
         unassign_after_s=DEFAULT_UNASSIGN_AFTER_S,
         min_interval_s=DEFAULT_MIN_INTERVAL_S,
         min_window_s=DEFAULT_MIN_WINDOW_S,
+        bringup_grace_s=rot.DEFAULT_BRINGUP_GRACE_S,
+        max_parallel_bringups=rot.DEFAULT_MAX_PARALLEL_BRINGUPS,
     )
     cfg_path = Path(path).expanduser() if path else default_config_path()
     doc = _read_json(cfg_path)
@@ -506,7 +690,34 @@ def load_rotation_config(
         unassign_after_s=_as_float(doc, "unassign_after_s", DEFAULT_UNASSIGN_AFTER_S, warnings),
         min_interval_s=_as_float(doc, "min_interval_s", DEFAULT_MIN_INTERVAL_S, warnings),
         min_window_s=_as_float(doc, "min_window_s", DEFAULT_MIN_WINDOW_S, warnings),
+        bringup_grace_s=max(
+            0.0,
+            _as_float(doc, "bringup_grace_s", rot.DEFAULT_BRINGUP_GRACE_S, warnings),
+        ),
+        max_parallel_bringups=max(
+            1,
+            int(_as_float(doc, "max_parallel_bringups", rot.DEFAULT_MAX_PARALLEL_BRINGUPS, warnings)),
+        ),
+        # 动态 starts 预算的安全系数：非法/<=0 时回退 1.45（L2FIX3 口径）。
+        budget_safety_factor=(
+            _as_float(
+                doc,
+                "budget_safety_factor",
+                rot.DEFAULT_BUDGET_SAFETY_FACTOR,
+                warnings,
+            )
+            or rot.DEFAULT_BUDGET_SAFETY_FACTOR
+        ),
         pool=_parse_pool(doc.get("pool"), warnings),
+        # 全局创建速率上限（次/小时）：池补位 + warm 补位合计，active 接班除外。
+        max_creates_per_hour=_as_int(
+            doc,
+            "max_creates_per_hour",
+            rot.DEFAULT_MAX_CREATES_PER_HOUR,
+            warnings,
+            minimum=0,
+        ),
+        reserved_ports=_parse_reserved_ports(doc.get("reserved_ports"), warnings),
     )
     mapping = load_account_mapping(mapping_path)
     for slug, entry in mapping["accounts"].items():
@@ -569,6 +780,9 @@ def load_rotation_config(
                         if raw_budget is None
                         else _as_budget(raw_budget, warnings, slug)
                     ),
+                    # 显式 starts = 手动优先（不被动态推导覆盖）；只写小时
+                    # 预算的账号仍由账号数推导 starts。
+                    budget_starts_explicit=_starts_budget_explicit(raw_budget),
                 )
     return cfg, accounts, warnings
 
@@ -594,24 +808,53 @@ def _next_free_backend(used: set[str]) -> str:
     raise RuntimeError("没有空闲的 relay backend 名")  # pragma: no cover
 
 
-def _next_free_port(used: set[int], *, start: int = AUTO_PORT_START) -> int:
-    port = int(start)
-    while port in used:
-        port += 1
-    return port
+def _next_free_port(
+    used: set[int],
+    *,
+    start: int = AUTO_PORT_START,
+    reserved_ports: Iterable[int] = (),
+    port_probe: Callable[[int], bool] | None = None,
+) -> int:
+    """从 ``start`` 起找第一个未占用、未预留、且**宿主上真的能绑**的端口。
+
+    ``used`` 只覆盖“我们自己记着的”端口；宿主上还可能有别人的监听（nginx
+    stream 的 Xray 入站、手工起的服务）。ROOTFIX-PORTFIX 的根因就是只看
+    ``used``：给 colab-h 分了 19010，而 19010 被 Xray 占着 → relay 绑不上 →
+    每 30s 重试失败 → 永久 503。所以分配时用 ``port_probe`` 试绑，被占就跳。
+    """
+    reserved = {int(p) for p in reserved_ports}
+    port = max(1, int(start))
+    while port <= MAX_PORT:
+        if port in used or port in reserved:
+            port += 1
+            continue
+        if port_probe is not None and not port_probe(port):
+            logger.info("rotation port occupied, skipping port=%s", port)
+            port += 1
+            continue
+        return port
+    raise RuntimeError(f"从 {start} 起没有空闲端口（试到 {MAX_PORT}）")
 
 
-def allocate_slot(used_backends: Iterable[str], used_ports: Iterable[int]) -> tuple[str, int]:
+def allocate_slot(
+    used_backends: Iterable[str],
+    used_ports: Iterable[int],
+    *,
+    reserved_ports: Iterable[int] = (),
+    port_probe: Callable[[int], bool] | None = None,
+) -> tuple[str, int]:
     """分配一个未被占用的 (backend, port)。
 
-    backend 用 ``colab-<字母>``（跳过已占用的），端口从 19002 起找第一个空闲。
-    已分配的映射永不回收（``used_*`` 包含所有历史映射），所以 backend 名和
-    端口都稳定：同一账号重启后仍是同一对。
+    backend 用 ``colab-<字母>``（跳过已占用的），端口从 19002 起找第一个空闲、
+    未预留、且宿主上试绑成功的。已分配的映射永不回收（``used_*`` 包含所有历史
+    映射），所以 backend 名和端口都稳定：同一账号重启后仍是同一对。
     """
     backends = set(used_backends)
     ports = set(used_ports)
     backend = _next_free_backend(backends)
-    port = _next_free_port(ports)
+    port = _next_free_port(
+        ports, reserved_ports=reserved_ports, port_probe=port_probe
+    )
     return backend, port
 
 
@@ -644,12 +887,24 @@ def _normalize_mapping_doc(doc: Any) -> dict[str, Any]:
                 or not 1 <= port <= 65535
             ):
                 continue
-            out["accounts"][slug] = {
+            item = {
                 "backend": backend,
                 "port": int(port),
                 "source": str(entry.get("source") or "auto"),
                 "assigned_at": float(entry.get("assigned_at") or 0.0),
             }
+            # 端口改派的审计字段（ROOTFIX-PORTFIX）：重载映射后还要能在文件/状态
+            # 里看到“从哪个端口、因为什么改过来的”。
+            reassigned_from = entry.get("reassigned_from")
+            if (
+                isinstance(reassigned_from, int)
+                and not isinstance(reassigned_from, bool)
+                and 1 <= reassigned_from <= MAX_PORT
+            ):
+                item["reassigned_from"] = int(reassigned_from)
+                item["reassigned_at"] = float(entry.get("reassigned_at") or 0.0)
+                item["reassigned_reason"] = str(entry.get("reassigned_reason") or "")
+            out["accounts"][slug] = item
     raw_migrations = doc.get("migrations")
     if isinstance(raw_migrations, dict):
         for slug, entry in raw_migrations.items():
@@ -682,12 +937,179 @@ def load_account_mapping(path: str | Path | None = None) -> dict[str, Any]:
     return _normalize_mapping_doc(_read_json(path or default_account_map_path()))
 
 
+def _port_unusable(
+    port: int,
+    *,
+    reserved_ports: Iterable[int] = (),
+    port_probe: Callable[[int], bool] | None = None,
+) -> str:
+    """端口不可用的原因：``"reserved"`` / ``"occupied"`` / ``""``（可用）。"""
+    if int(port) in {int(p) for p in reserved_ports}:
+        return "reserved"
+    if port_probe is not None and not port_probe(int(port)):
+        return "occupied"
+    return ""
+
+
+def _relay_listens_on(states: dict[str, Any] | None, backend: str, port: int) -> bool:
+    """relay-status 是否表明 ``backend`` 正在 ``port`` 上监听（这就不算冲突）。"""
+    if not states:
+        return False
+    entry = states.get(backend)
+    if not isinstance(entry, dict) or not entry.get("listen"):
+        return False
+    addr_port = _addr_port(entry.get("addr"))
+    return addr_port is None or addr_port == int(port)
+
+
+def reconcile_mapping_ports(
+    accounts: dict[str, "AccountConfig"],
+    mapping: dict[str, Any],
+    *,
+    reserved_ports: Iterable[int] = (),
+    manual_slugs: Iterable[str] = (),
+    port_probe: Callable[[int], bool] | None = None,
+    relay_states: dict[str, dict[str, Any]] | None = None,
+    now: float = 0.0,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """复核已持久化的自动映射端口，返回 ``(changes, warnings)``。
+
+    判定（ROOTFIX-PORTFIX 根因：分配时没探测宿主占用）：
+
+    * 预留端口（``reserved_ports``）→ 自动映射必须改派，手动映射只告警；
+    * 试绑失败 + relay-status 表明 relay 没在该端口监听 → 被外部进程占用，
+      自动映射改派，手动映射只告警；
+    * 试绑失败 + relay-status 不可确认（None）→ **不改派**，只告警
+      （``port_conflict_unverified``）：误判会让正在服务的后端换端口，代价
+      比“暂时不改派”高得多；
+    * relay 正在该端口监听 → 正常，不动。
+
+    ``manual_slugs`` / ``source="manual"`` 的映射是用户意图，永不自动改派
+    （只告警，由运维改 rotation.json）。
+
+    改派会同时更新 ``accounts``（同一 tick 的 plan 立刻用新端口）和
+    ``mapping["accounts"][slug"]``（调用方负责持久化），并记录
+    ``reassigned_from/at/reason`` 便于复盘。
+    """
+    changes: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    reserved = {int(p) for p in reserved_ports}
+    manual = {str(s) for s in manual_slugs}
+    used_ports = {int(ac.port) for ac in accounts.values()} | {GENERIC_PORT}
+    for slug, entry in mapping.get("accounts", {}).items():
+        if slug not in accounts and isinstance(entry, dict):
+            try:
+                used_ports.add(int(entry.get("port")))
+            except (TypeError, ValueError):
+                continue
+    for migration in mapping.get("migrations", {}).values():
+        if isinstance(migration, dict):
+            try:
+                used_ports.add(int(migration.get("to_port")))
+            except (TypeError, ValueError):
+                continue
+
+    # 手写账号（DEFAULT_BACKENDS / rotation.json）通常**不在**映射文件里，
+    # 它们的端口冲突同样要报（只告警不改派），所以遍历两侧的并集。
+    for slug in sorted(set(mapping.get("accounts", {})) | set(accounts)):
+        if slug not in accounts:
+            continue
+        raw_entry = mapping.get("accounts", {}).get(slug)
+        entry = raw_entry if isinstance(raw_entry, dict) else {}
+        backend = str(entry.get("backend") or accounts[slug].backend)
+        try:
+            port = int(entry["port"] if entry else accounts[slug].port)
+        except (KeyError, TypeError, ValueError):
+            continue
+        reason = _port_unusable(
+            port, reserved_ports=reserved, port_probe=port_probe
+        )
+        if not reason:
+            continue
+        if reason == "occupied" and _relay_listens_on(relay_states, backend, port):
+            continue
+        # 没有映射条目 = 纯手写配置 → 手动映射。
+        is_manual = (
+            not entry or slug in manual or str(entry.get("source") or "") == "manual"
+        )
+        if is_manual:
+            warnings.append(
+                {
+                    "kind": "port_conflict_manual",
+                    "account": slug,
+                    "backend": backend,
+                    "port": port,
+                    "reason": reason,
+                    "message": (
+                        f"手动映射账号 {slug}（{backend}）的端口 {port} "
+                        f"不可用（{reason}），按用户意图保留，请改 rotation.json"
+                    ),
+                }
+            )
+            continue
+        if reason == "occupied" and relay_states is None:
+            warnings.append(
+                {
+                    "kind": "port_conflict_unverified",
+                    "account": slug,
+                    "backend": backend,
+                    "port": port,
+                    "reason": reason,
+                    "message": (
+                        f"账号 {slug}（{backend}）的端口 {port} 试绑失败，但 "
+                        "relay-status 不可确认，暂不改派"
+                    ),
+                }
+            )
+            continue
+        try:
+            new_port = _next_free_port(
+                used_ports, reserved_ports=reserved, port_probe=port_probe
+            )
+        except RuntimeError as exc:
+            warnings.append(
+                {
+                    "kind": "port_reconcile_failed",
+                    "account": slug,
+                    "backend": backend,
+                    "port": port,
+                    "reason": reason,
+                    "message": f"账号 {slug}（{backend}）端口 {port} 需要改派，但没找到空闲端口：{exc}",
+                }
+            )
+            continue
+        entry["port"] = int(new_port)
+        entry["reassigned_from"] = int(port)
+        entry["reassigned_at"] = float(now)
+        entry["reassigned_reason"] = reason
+        accounts[slug] = AccountConfig(
+            backend=accounts[slug].backend,
+            port=int(new_port),
+            budget=accounts[slug].budget,
+            budget_starts_explicit=accounts[slug].budget_starts_explicit,
+        )
+        used_ports.add(int(new_port))
+        changes.append(
+            {
+                "account": slug,
+                "backend": backend,
+                "from_port": int(port),
+                "to_port": int(new_port),
+                "reason": reason,
+                "at": float(now),
+            }
+        )
+    return changes, warnings
+
+
 def _apply_primary_migration(
     accounts: dict[str, AccountConfig],
     mapping: dict[str, Any],
     now: float,
     *,
     create: bool,
+    reserved_ports: Iterable[int] = (),
+    port_probe: Callable[[int], bool] | None = None,
 ) -> bool:
     """primary 从通用后端 ``colab``(:19002) 迁移到独占端口。
 
@@ -712,7 +1134,9 @@ def _apply_primary_migration(
         mapping["migrations"][PRIMARY_SLUG] = {
             "backend": entry.backend,
             "from_port": entry.port,
-            "to_port": _next_free_port(used_ports),
+            "to_port": _next_free_port(
+                used_ports, reserved_ports=reserved_ports, port_probe=port_probe
+            ),
             "state": "pending",
             "assigned_at": float(now),
             "activated_at": 0.0,
@@ -729,6 +1153,7 @@ def _apply_primary_migration(
             backend=str(migration["backend"]),
             port=int(migration["to_port"]),
             budget=entry.budget,
+            budget_starts_explicit=entry.budget_starts_explicit,
         )
         return True
     return False
@@ -739,6 +1164,9 @@ def resolve_account_configs(
     accounts: dict[str, AccountConfig],
     mapping: dict[str, Any],
     now: float,
+    *,
+    reserved_ports: Iterable[int] = (),
+    port_probe: Callable[[int], bool] | None = None,
 ) -> tuple[dict[str, AccountConfig], dict[str, Any], bool]:
     """把手写的账号映射补齐成“每个启用账号都有 backend/端口”。
 
@@ -755,10 +1183,23 @@ def resolve_account_configs(
     返回 (解析后的账号表, 更新后的映射文档, 是否有变化)。
     """
     resolved = {
-        slug: AccountConfig(backend=ac.backend, port=ac.port, budget=ac.budget)
+        slug: AccountConfig(
+            backend=ac.backend,
+            port=ac.port,
+            budget=ac.budget,
+            # 手动显式给了 starts 的账号不能被自动映射“洗掉”这个标记。
+            budget_starts_explicit=ac.budget_starts_explicit,
+        )
         for slug, ac in accounts.items()
     }
-    changed = _apply_primary_migration(resolved, mapping, now, create=True)
+    changed = _apply_primary_migration(
+        resolved,
+        mapping,
+        now,
+        create=True,
+        reserved_ports=reserved_ports,
+        port_probe=port_probe,
+    )
     used_backends = {ac.backend for ac in resolved.values()}
     used_ports = {ac.port for ac in resolved.values()}
     used_backends.add(GENERIC_BACKEND)
@@ -775,12 +1216,28 @@ def resolve_account_configs(
         if slug in resolved:
             continue
         entry = mapping["accounts"].get(slug)
-        if entry is not None and entry["backend"] not in used_backends and int(
-            entry["port"]
-        ) not in used_ports:
+        reusable = (
+            entry is not None
+            and entry["backend"] not in used_backends
+            and int(entry["port"]) not in used_ports
+            # 历史条目也要过一遍“端口现在还能不能用”：映射是上次分配时写下的，
+            # 之后宿主上可能已经有别人占了它（ROOTFIX-PORTFIX 的 19010）。
+            # 不能复用就重新分配——这就是分配期的避让。
+            and not _port_unusable(
+                int(entry["port"]),
+                reserved_ports=reserved_ports,
+                port_probe=port_probe,
+            )
+        )
+        if reusable:
             backend, port = entry["backend"], int(entry["port"])
         else:
-            backend, port = allocate_slot(used_backends, used_ports)
+            backend, port = allocate_slot(
+                used_backends,
+                used_ports,
+                reserved_ports=reserved_ports,
+                port_probe=port_probe,
+            )
             changed = True
         used_backends.add(backend)
         used_ports.add(port)
@@ -846,6 +1303,9 @@ class RotationController:
         reachability_provider: Callable[[str, int], bool | None] | None = None,
         relay_policy_dir: str | Path | None = None,
         relay_policy_src_dir: str | Path | None = None,
+        relay_status_path: str | Path | None = None,
+        port_probe: Callable[[int], bool] | None = None,
+        port_reconcile_interval_s: float = PORT_RECONCILE_INTERVAL_S,
         pre_stop_rescue: Callable[[str, str, str], dict[str, Any] | None] | None = None,
         now: Callable[[], float] | None = None,
         tick_interval_s: float = DEFAULT_TICK_INTERVAL_S,
@@ -890,6 +1350,30 @@ class RotationController:
         self._relay_policy_src_dir = (
             Path(relay_policy_src_dir).expanduser() if relay_policy_src_dir else None
         )
+        #: relay 状态文件（后端端口是否真的在监听）；端口对账用它区分“被外部
+        #: 占用”与“relay 自己在监听”。
+        self.relay_status_path = (
+            Path(relay_status_path).expanduser()
+            if relay_status_path
+            else default_relay_status_path()
+        )
+        #: 端口试绑探测（测试注入点）：(port) -> 宿主上是否可绑。默认真实试绑。
+        self._port_probe = port_probe or probe_port_bindable
+        #: 端口对账节奏：首 tick / 映射文件变化立即跑，其余按这个间隔复查。
+        self._port_reconcile_interval_s = max(
+            0.0, float(port_reconcile_interval_s)
+        )
+        self._port_reconcile_at = 0.0
+        #: 上次对账时映射文件里的 (slug, backend, port) 快照。只比较**端口分配
+        #: 本身**，不看 mtime：primary 迁移 done 之后每个 tick 都会重写映射文件
+        #: （重新套用 to_port），看 mtime 会变成每 tick 都跑一遍对账。
+        self._port_reconcile_signature: tuple[tuple[str, str, int], ...] | None = None
+        #: 上次对账时的预留端口集。rotation.json 改了 ``reserved_ports`` 也要
+        #: 立即复核：刚被预留的端口上可能正躺着一个自动映射，等固定间隔（300s）
+        #: 才改派等于让 relay 白绑几分钟。
+        self._port_reconcile_reserved: tuple[int, ...] | None = None
+        #: 最近一次对账结果（随状态文件回显，便于排障）。
+        self._port_reconcile: dict[str, Any] = {}
         self._health_timeout_s = max(0.1, float(health_timeout_s))
         #: Stop 旧租约前的 best-effort 抢救（拉回工作区）。任何失败都不能阻塞
         #: Stop，调用处已包 try/except；None 表示不抢救。
@@ -921,6 +1405,14 @@ class RotationController:
         self._state: dict[str, Any] | None = None
         #: 最近一轮的容量口径（账号数 N / min_serving / 上限 / 可服务条数）。
         self._capacity: dict[str, Any] = {}
+        #: 动态 starts 预算的最近一次推导（N / 寿命 / floor / 每账号额度）。
+        #: 只在 N、floor 变化或寿命估计漂移 >±20% 时重算，其它 tick 直接复用；
+        #: 重算只改“后续分配用的额度”，不动任何已在进行的 bring-up。
+        self._budget_alloc: rot.BudgetAllocation | None = None
+        #: 每账号**生效**的 starts 额度（含手动优先），随状态文件回显。
+        self._budget_effective: dict[str, int] = {}
+        #: 最近一次寿命估计的原始样本（毫秒级缓存，避免每 tick 重读大文件）。
+        self._lifetime_cache: dict[str, Any] | None = None
         self._last_plan: dict[str, Any] | None = None
         self._action_history: list[dict[str, Any]] = []
         #: 已抢救过的租约 id（兜底与前 Stop 共用；持久化到状态文件）。
@@ -929,14 +1421,25 @@ class RotationController:
         self._rescue_outcomes: dict[str, dict[str, Any]] = {}
         #: bring-up 失败退避：slug → {failures, until, last_lease}（持久化）。
         self._backoff: dict[str, dict[str, Any]] = {}
+        #: 已确认死亡（runtime 被回收）的短冷却：slug → {until, last_lease,
+        #: lifetime_s}（持久化）。与 ``_backoff`` 独立，上限 DEATH_BACKOFF_S。
+        self._death_backoff: dict[str, dict[str, Any]] = {}
+        #: 连续短命死亡（存活 < SHORT_LIVED_S）的账号级指数退避档位：
+        #: slug → {failures, until, last_lease, lifetime_s}（持久化）。
+        #: 与 ``_death_backoff`` 分开存：后者只表达“现在到什么时候不可选”，
+        #: 这里保留连续次数，供下一次短命死亡继续升级（120→600→1800→7200）。
+        self._short_lived: dict[str, dict[str, Any]] = {}
         #: 已经计入退避的租约 id（同一条失败租约只计一次；持久化）。
         self._backoff_counted: set[str] = set()
         #: 预算预警的“已发过”状态：key(slug:metric) → 是否在告警中（持久化，
         #: 只在跨阈值时发一次，回落到阈值以下才清零，避免每 tick 刷屏）。
         self._budget_alert_keys: dict[str, bool] = {}
-        #: 同因告警的限频游标：kind → {at, message}（持久化）。窗口内的同 kind
-        #: 告警不再追写；补位/交接成功后清空（状态变化时允许立即再报）。
+        #: 同因告警的限频游标：kind[:discriminator] → {at, message}（持久化）。
+        #: 窗口内的同 kind 告警不再追写；根因消失时才清空。
         self._alert_repeat: dict[str, dict[str, Any]] = {}
+        #: 被限频抑制的计数：key → {count, first, last}。只累计，不逐条打日志；
+        #: 窗口结束/清空时输出一条带 count 的汇总。
+        self._alert_suppressed: dict[str, dict[str, Any]] = {}
         #: 已消费的执行端死亡事件文件游标（offset + inode，持久化）。
         self._events_offset = 0
         self._events_inode: int | None = None
@@ -1016,6 +1519,25 @@ class RotationController:
         counted = doc.get("backoff_counted") or []
         if isinstance(counted, list):
             self._backoff_counted = {str(x) for x in counted if isinstance(x, str)}
+        death_backoff = doc.get("death_backoff") or {}
+        if isinstance(death_backoff, dict):
+            for slug, entry in death_backoff.items():
+                if isinstance(slug, str) and isinstance(entry, dict):
+                    self._death_backoff[slug] = {
+                        "until": float(entry.get("until") or 0.0),
+                        "last_lease": str(entry.get("last_lease") or ""),
+                        "lifetime_s": float(entry.get("lifetime_s") or 0.0),
+                    }
+        short_lived = doc.get("short_lived_backoff") or {}
+        if isinstance(short_lived, dict):
+            for slug, entry in short_lived.items():
+                if isinstance(slug, str) and isinstance(entry, dict):
+                    self._short_lived[slug] = {
+                        "failures": int(entry.get("failures") or 0),
+                        "until": float(entry.get("until") or 0.0),
+                        "last_lease": str(entry.get("last_lease") or ""),
+                        "lifetime_s": float(entry.get("lifetime_s") or 0.0),
+                    }
         budget_keys = doc.get("budget_alert_keys") or {}
         if isinstance(budget_keys, dict):
             self._budget_alert_keys = {
@@ -1026,6 +1548,17 @@ class RotationController:
             self._alert_repeat = {
                 str(k): dict(v)
                 for k, v in repeat.items()
+                if isinstance(k, str) and isinstance(v, dict)
+            }
+        suppressed = doc.get("alert_suppressed") or {}
+        if isinstance(suppressed, dict):
+            self._alert_suppressed = {
+                str(k): {
+                    "count": int((v or {}).get("count") or 0),
+                    "first": float((v or {}).get("first") or 0.0),
+                    "last": float((v or {}).get("last") or 0.0),
+                }
+                for k, v in suppressed.items()
                 if isinstance(k, str) and isinstance(v, dict)
             }
         events = doc.get("executor_events") or {}
@@ -1087,19 +1620,46 @@ class RotationController:
 
     # —— 动态账号映射 / 退避 / 预算预警 / 死亡事件 ——
 
+    def _reload_account_map_if_changed(self) -> None:
+        """状态侧映射文件被外部改写时重载（运维手工改 / 上个进程写的）。
+
+        控制器启动时只读一次映射；没有这条路径，“映射重载后再对账”就永远
+        不会发生——外部把端口改回被占用的值也没人复核。只比较 ``accounts``
+        （端口分配本身）：``updated`` / 迁移的 ``checked_at`` 这类字段每 tick
+        都在变，比它们只会变成每 tick 重读。
+        """
+        if str(self.account_map_path) in self._pending_disk_writes:
+            return
+        doc = load_account_mapping(self.account_map_path)
+        accounts = doc.get("accounts") or {}
+        if accounts == (self._account_map.get("accounts") or {}):
+            return
+        self._account_map["accounts"] = accounts
+        self._account_map["migrations"] = doc.get("migrations") or {}
+        self._account_map["updated"] = float(doc.get("updated") or 0.0)
+        logger.info(
+            "rotation account map reloaded accounts=%s", sorted(accounts)
+        )
+
     def _resolve_accounts(self, now: float, raw_accounts: list[Any]) -> list[str]:
         """给每个启用账号补齐 backend/端口；返回仍未映射的 slug 列表。
 
         手写映射优先；新增账号自动拿 ``colab-<字母>`` + 空闲端口，并落盘到
         状态侧映射文件（rotation.json 只读，永不改写）。
         """
+        self._reload_account_map_if_changed()
         enabled = []
         for acc in raw_accounts:
             slug = str(_account_field(acc, "slug", "") or "")
             if slug:
                 enabled.append(slug)
         resolved, mapping, changed = resolve_account_configs(
-            enabled, self.account_configs, self._account_map, now
+            enabled,
+            self.account_configs,
+            self._account_map,
+            now,
+            reserved_ports=self.config.reserved_ports,
+            port_probe=self._port_probe,
         )
         self.account_configs = resolved
         self._account_map = mapping
@@ -1107,6 +1667,139 @@ class RotationController:
             mapping["updated"] = now
             self._write_json_deferred(self.account_map_path, mapping, "account map")
         return [slug for slug in enabled if slug not in resolved]
+
+    # —— 端口占用对账（ROOTFIX-PORTFIX 根治）——
+
+    def _manual_mapping_slugs(self) -> set[str]:
+        """手写映射的账号：内置表 + rotation.json 的 accounts 段。
+
+        这些账号的端口是用户意图，对账时只告警、绝不自动改派。注意这里只读
+        rotation.json——那是用户手写文件，控制器永不改写。
+        """
+        slugs = set(DEFAULT_BACKENDS)
+        doc = _read_json(self.config_path)
+        accounts = doc.get("accounts") if isinstance(doc, dict) else None
+        if isinstance(accounts, dict):
+            slugs.update(slug for slug in accounts if isinstance(slug, str) and slug)
+        return slugs
+
+    def _mapping_signature(self) -> tuple[tuple[str, str, int], ...]:
+        """映射文件里“谁用哪个 backend/端口”的快照（忽略 updated 之类的噪声）。"""
+        accounts = self._account_map.get("accounts") or {}
+        out: list[tuple[str, str, int]] = []
+        for slug, entry in accounts.items():
+            if not isinstance(entry, dict):
+                continue
+            try:
+                port = int(entry.get("port"))
+            except (TypeError, ValueError):
+                continue
+            out.append((str(slug), str(entry.get("backend") or ""), port))
+        return tuple(sorted(out))
+
+    def _reserved_ports_snapshot(self) -> tuple[int, ...]:
+        return tuple(sorted({int(p) for p in self.config.reserved_ports}))
+
+    def _port_reconcile_due(self, now: float) -> bool:
+        """是否该跑端口对账：首次/端口分配变化/预留集变化立即跑，否则按间隔。"""
+        if self._port_reconcile_at <= 0.0:
+            return True
+        if self._port_reconcile_signature != self._mapping_signature():
+            return True
+        if self._port_reconcile_reserved != self._reserved_ports_snapshot():
+            return True
+        return (float(now) - self._port_reconcile_at) >= self._port_reconcile_interval_s
+
+    def _reconcile_port_assignments(self, now: float, *, force: bool = False) -> None:
+        """启动/重读映射时复核已持久化端口：被外部占用则改派（自动映射）。
+
+        ROOTFIX-PORTFIX 根因：自动映射曾把 colab-h 分到 19010，而 19010 早已
+        被宿主 nginx stream 的 Xray 入站占用。relay 绑不上 → 每 30s 重试失败
+        → executor REGISTER 被拒 → 该后端永久不可用（前端恒 503），而映射
+        文件里一切“正常”。所以分配之后必须再对账一次：
+
+        * 自动映射：试绑失败且 relay-status 表明该 backend 未监听 → 改派到下一个
+          能绑的端口，**先持久化**（relay 策略随即同步，relay 热加载以持久化
+          映射为准），并写日志/告警；
+        * 手动映射：只告警不改派（用户意图优先，由运维改 rotation.json）；
+        * relay-status 不可确认时不改派（只告警 ``unverified``）——误判的代价
+          比“暂时不改派”高得多。
+
+        任何异常只记日志，绝不影响 tick 主流程。
+        """
+        if not force and not self._port_reconcile_due(now):
+            return
+        try:
+            relay_states = read_relay_backend_states(self.relay_status_path, now=now)
+            manual = self._manual_mapping_slugs()
+            changes, warnings = reconcile_mapping_ports(
+                self.account_configs,
+                self._account_map,
+                reserved_ports=self.config.reserved_ports,
+                manual_slugs=manual,
+                port_probe=self._port_probe,
+                relay_states=relay_states,
+                now=now,
+            )
+        except Exception as exc:  # noqa: BLE001 — 对账失败不能拖垮 tick
+            logger.warning("rotation port reconcile failed: %s", exc)
+            self._record_alert("port_reconcile_failed", f"端口对账失败：{exc}")
+            return
+        if changes:
+            self._account_map["updated"] = now
+            self._write_json_deferred(self.account_map_path, self._account_map, "account map")
+            for change in changes:
+                slug = change["account"]
+                backend = change["backend"]
+                old_port = change["from_port"]
+                new_port = change["to_port"]
+                reason = change["reason"]
+                logger.warning(
+                    "rotation port reassigned account=%s backend=%s from=%s to=%s reason=%s",
+                    slug,
+                    backend,
+                    old_port,
+                    new_port,
+                    reason,
+                )
+                # 立即下发策略，别等 keepalive 下一轮（relay 热加载 ~2s）。
+                self._ensure_relay_policy(backend, new_port)
+                self._record_alert(
+                    "port_reassigned",
+                    f"账号 {slug}（{backend}）端口 {old_port} 不可用（{reason}），"
+                    f"已自动改派到 {new_port}",
+                    account=slug,
+                    backend=backend,
+                    from_port=old_port,
+                    to_port=new_port,
+                    reason=reason,
+                )
+        for warning in warnings:
+            logger.warning(
+                "rotation port conflict account=%s backend=%s port=%s reason=%s manual=%s",
+                warning.get("account"),
+                warning.get("backend"),
+                warning.get("port"),
+                warning.get("reason"),
+                warning.get("kind") == "port_conflict_manual",
+            )
+            self._record_alert(
+                str(warning.get("kind") or "port_conflict"),
+                str(warning.get("message") or ""),
+                account=warning.get("account"),
+                backend=warning.get("backend"),
+                port=warning.get("port"),
+                reason=warning.get("reason"),
+            )
+        self._port_reconcile_at = float(now)
+        self._port_reconcile_signature = self._mapping_signature()
+        self._port_reconcile_reserved = self._reserved_ports_snapshot()
+        self._port_reconcile = {
+            "at": float(now),
+            "relay_status": "known" if relay_states is not None else "unknown",
+            "reassigned": list(changes),
+            "warnings": list(warnings),
+        }
 
     def _ensure_relay_policy(self, backend: str, port: int) -> bool:
         """把目标端口写进 relay 后端策略（监听的前提条件）。
@@ -1417,16 +2110,23 @@ class RotationController:
         return consumed
 
     def _update_bringup_backoff(self, now: float, leases: list[rot.LeaseView]) -> None:
-        """bring-up 失败退避：建租约失败/同步失败/注册探活失败 → 指数退避。
+        """两套互不干扰的退避：bring-up 失败 vs 已确认死亡。
 
-        触发条件（**只看 bring-up 阶段**，正常到期回收不算）：
+        * **bring-up 失败**（从未 READY，``death_confirmed=False``）：建租约
+          失败/同步失败/注册探活失败 → 指数退避 1m→2m→4m→8m→15m，同一租约
+          只计一次；
+        * **已确认死亡**（曾经 READY 后 LOST/FAILED）：runtime 被回收，账号
+          本身没被惩罚 → 只给 ``DEATH_BACKOFF_S``（120s）短冷却（即使只活了
+          300s，也是回收而非拉起失败），
+          **不累加** bring-up 失败次数。L5R3 的 ``failures=8, delay=900s`` 就是
+          两类失败混在一个计数器里造成的。
 
-        * 租约以 FAILED/LOST 结束，且 lifetime < ``lead_s``（还没到交接期就
-          死了，说明是拉起阶段的问题）；
-        * 同一租约只计一次（``_backoff_counted``）。
-
-        退避 1m → 2m → 4m → 8m → 15m（上限），成功 READY（status=ACTIVE）
-        立刻清零。``pick_account`` 会跳过 ``backoff_until`` 未到的账号。
+        成功 READY（status=ACTIVE）立刻清零 bring-up / 死亡两套退避；
+        **短命计数例外**：只有该租约实际存活 ≥ ``SHORT_LIVED_S``（900s）才
+        清零。ACTIVE 本身不构成存活证明——替换租约刚 READY 就被回收时，
+        若在这里无条件清零，主循环会永远停在 ``failures=1``，连续 3 次
+        短命也触发不了 ≥7200s 休整（COLAB-P0-1）。``pick_account`` 会分别
+        检查 ``backoff_until`` / ``death_backoff_until``。
         """
         changed = False
         for lease in leases:
@@ -1434,8 +2134,25 @@ class RotationController:
             if not slug:
                 continue
             if lease.status == rot.ACTIVE and lease.role in rot.SERVING_ROLES:
-                # 成功 READY：清零退避。
+                # 成功 READY：bring-up 与死亡冷却清零。
                 if self._backoff.pop(slug, None) is not None:
+                    changed = True
+                if self._death_backoff.pop(slug, None) is not None:
+                    changed = True
+                # P0-1：短命计数只在“活够 900s”时清零。年龄取 started
+                # （真正 READY 的时刻），缺失时回退 created；年龄未知/非有限
+                # 一律视为不满足存活门槛，宁可继续升级退避。
+                alive_s: float | None = None
+                if lease.started is not None:
+                    alive_s = now - float(lease.started)
+                elif lease.created:
+                    alive_s = now - float(lease.created)
+                if (
+                    alive_s is not None
+                    and math.isfinite(alive_s)
+                    and alive_s >= rot.SHORT_LIVED_S
+                    and self._short_lived.pop(slug, None) is not None
+                ):
                     changed = True
                 continue
             if lease.status not in (rot.FAILED, rot.LOST):
@@ -1445,8 +2162,67 @@ class RotationController:
             lifetime = None
             if lease.finished is not None:
                 lifetime = float(lease.finished) - float(lease.created)
-            if lifetime is not None and lifetime >= self.config.lead_s:
-                # 正常到期/交接期的死亡不是 bring-up 失败。
+            if lease.death_confirmed:
+                # 曾经 READY、随后确认丢失：runtime 回收，不是 bring-up 失败
+                # （哪怕只活了 300s）。不累加 bring-up 失败次数。
+                #
+                # P0-1：存活 < SHORT_LIVED_S（900s）算“短命死亡”，按账号做
+                # 指数退避 120→600→1800→7200s，连续 3 次休整 ≥7200s；
+                # 活过 900s 的死亡仍只给 DEATH_BACKOFF_S（120s），并清零
+                # 短命计数（证明该账号能跑久，不该继续升级惩罚）。
+                self._backoff_counted.add(lease.id)
+                finished = float(lease.finished) if lease.finished is not None else now
+                if now - finished <= rot.DEATH_BACKOFF_S:
+                    lifetime_s = float(lifetime or 0.0)
+                    short = rot.is_short_lived(lifetime)
+                    prev = self._short_lived.get(slug) or {}
+                    if short:
+                        failures = int(prev.get("failures") or 0) + 1
+                        delay = rot.short_lived_backoff(failures)
+                        self._short_lived[slug] = {
+                            "failures": failures,
+                            "until": float(now) + delay,
+                            "last_lease": lease.id,
+                            "lifetime_s": round(lifetime_s, 3),
+                        }
+                    else:
+                        failures = 0
+                        delay = rot.DEATH_BACKOFF_S
+                        self._short_lived.pop(slug, None)
+                    self._death_backoff[slug] = {
+                        "until": float(now) + delay,
+                        "last_lease": lease.id,
+                        "lifetime_s": round(lifetime_s, 3),
+                        "short_lived": short,
+                        "short_lived_failures": failures,
+                    }
+                    if short:
+                        logger.warning(
+                            "rotation short-lived death account=%s lifetime_s=%.0f "
+                            "failures=%s rest_s=%.0f lease=%s",
+                            slug,
+                            lifetime_s,
+                            failures,
+                            delay,
+                            lease.id,
+                        )
+                        self._record_alert(
+                            "short_lived_death",
+                            f"账号 {slug} runtime 仅存活 {int(lifetime_s)}s（<"
+                            f"{int(rot.SHORT_LIVED_S)}s），第 {failures} 次，休整 "
+                            f"{int(delay)}s",
+                            account=slug,
+                            lease_id=lease.id,
+                        )
+                    else:
+                        logger.info(
+                            "rotation death backoff account=%s lifetime_s=%.0f delay_s=%.0f lease=%s",
+                            slug,
+                            lifetime_s,
+                            delay,
+                            lease.id,
+                        )
+                changed = True
                 continue
             self._backoff_counted.add(lease.id)
             prev = self._backoff.get(slug) or {}
@@ -1475,8 +2251,224 @@ class RotationController:
             keep = sorted(self._backoff_counted)[-MAX_BACKOFF_COUNTED:]
             self._backoff_counted = set(keep)
             changed = True
+        # 过期的死亡冷却顺手清掉，状态文件不膨胀。
+        # 注意：_short_lived 的 until 已过不代表计数作废（它记的是“连续短命”）；
+        # 只有该账号的租约存活 ≥ SHORT_LIVED_S 后仍 READY，或出现长寿命
+        # 死亡时才清零——ACTIVE 刚 READY 不算存活证明（COLAB-P0-1）。
+        expired = [slug for slug, entry in self._death_backoff.items() if float(entry.get("until") or 0.0) <= now]
+        for slug in expired:
+            self._death_backoff.pop(slug, None)
+            changed = True
         if changed:
-            logger.debug("rotation backoff updated accounts=%s", sorted(self._backoff))
+            logger.debug(
+                "rotation backoff updated accounts=%s death=%s",
+                sorted(self._backoff),
+                sorted(self._death_backoff),
+            )
+
+    # —— 动态 starts 预算：寿命估计 + 按账号数重算 ——
+
+    def _events_uptimes(self, now: float) -> list[float]:
+        """从 executor-events 尾部读 24h 内**异常死亡**的 uptime_s 样本。
+
+        与事件消费游标无关（游标只往前推、重启从文件尾续读，看不到历史寿命）：
+        这里按 ``dead_at`` 回看 ``BUDGET_LIFETIME_WINDOW_S``，只读文件尾部
+        ``BUDGET_EVENTS_TAIL_BYTES`` 字节。计划内断开（rotation/stop/...）
+        不算回收样本，否则会把窗口结束时的正常轮换算进“寿命”。
+        """
+        path = self.executor_events_path()
+        try:
+            stat = path.stat()
+        except OSError:
+            return []
+        size = int(stat.st_size)
+        key = (str(path), size, int(stat.st_mtime))
+        cached = self._lifetime_cache
+        if cached is not None and cached.get("events_key") == key:
+            return list(cached.get("events_uptimes") or [])
+        start = max(0, size - BUDGET_EVENTS_TAIL_BYTES)
+        try:
+            with path.open("rb") as fh:
+                fh.seek(start)
+                data = fh.read()
+        except OSError:
+            return []
+        if start > 0:
+            # 从中间开始时丢掉第一行（可能被截断）。
+            cut = data.find(b"\n")
+            data = b"" if cut < 0 else data[cut + 1 :]
+        out: list[float] = []
+        for raw_line in data.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                event = json.loads(line.decode("utf-8", "replace"))
+            except (ValueError, UnicodeDecodeError):
+                continue
+            if not isinstance(event, dict):
+                continue
+            if not self._death_event_is_abnormal(str(event.get("reason") or "")):
+                continue
+            uptime = event.get("uptime_s")
+            if (
+                not isinstance(uptime, (int, float))
+                or isinstance(uptime, bool)
+                or not math.isfinite(float(uptime))
+                or float(uptime) <= 0
+            ):
+                continue
+            event_ts = _event_time(event)
+            if event_ts is not None:
+                age = float(now) - event_ts
+                if age > BUDGET_LIFETIME_WINDOW_S or age < -60.0:
+                    continue
+            out.append(float(uptime))
+        self._lifetime_cache = {
+            "events_key": key,
+            "events_uptimes": out,
+        }
+        return out
+
+    def _lease_uptimes(
+        self, now: float, rows: list[dict[str, Any]] | None
+    ) -> list[float]:
+        """从状态历史（租约行）取 24h 内确认死亡的 runtime 寿命样本。
+
+        只取 ``status∈{lost,failed}`` 且 ``created``/``finished`` 都有的行：
+        stopped 是计划内轮换（寿命被 ``window_s`` 截断，会把均值抬高），不能算。
+        """
+        out: list[float] = []
+        for row in rows or []:
+            status = str(row.get("status") or "")
+            if status not in (rot.LOST, rot.FAILED):
+                continue
+            created = row.get("created")
+            finished = row.get("finished")
+            if (
+                not isinstance(created, (int, float))
+                or isinstance(created, bool)
+                or not isinstance(finished, (int, float))
+                or isinstance(finished, bool)
+            ):
+                continue
+            lifetime = float(finished) - float(created)
+            if lifetime <= 0 or float(now) - float(finished) > BUDGET_LIFETIME_WINDOW_S:
+                continue
+            out.append(lifetime)
+        return out
+
+    def _lifetime_estimate(
+        self, now: float, rows: list[dict[str, Any]] | None = None
+    ) -> tuple[float, str, int]:
+        """滚动实测平均寿命 → (mean_s, source, samples)。
+
+        样本来源优先级：executor-events（relay 写的死亡事件，uptime 是实测
+        runtime 寿命）→ 状态历史（租约行的 created/finished）→ 回退 L2FIX3
+        的 ``FALLBACK_MEAN_LIFETIME_S``。两类来源按 ``round(uptime/5s)`` 去重，
+        同一次死亡不会投两票。历史不足 ``MIN_LIFETIME_SAMPLES`` 条就用回退值
+        （调用方在预算日志里标注 ``source=fallback``）。
+        """
+        events = self._events_uptimes(now)
+        leases = self._lease_uptimes(now, rows)
+        seen: dict[tuple[str, int], float] = {}
+        for value in events + leases:
+            key = ("", int(round(value / 5.0)))
+            seen.setdefault(key, float(value))
+        samples = list(seen.values())
+        if len(samples) < rot.MIN_LIFETIME_SAMPLES:
+            return float(rot.FALLBACK_MEAN_LIFETIME_S), "fallback", len(samples)
+        source = "events" if len(events) >= len(leases) else "leases"
+        return sum(samples) / len(samples), source, len(samples)
+
+    def _refresh_budget_allocation(
+        self,
+        now: float,
+        account_count: int,
+        floor: int,
+        rows: list[dict[str, Any]] | None = None,
+    ) -> rot.BudgetAllocation | None:
+        """按当前 N/floor/寿命推导每账号 starts 预算（条件不满足时复用上次）。
+
+        重算触发：
+
+        * **账号数变化**（N 变）→ 立即重算（用户 2026-12-02 的裁决）；
+        * **floor 变化**（min_serving 改配置）→ 立即重算；
+        * **寿命估计漂移 >±20%**（相对上次取用的均值）→ 重算；
+        * 首次 / 回退值变为实测值（source 变）→ 重算。
+
+        重算只改 ``self._budget_alloc``（后续分配判定用的额度），不碰任何
+        已在 STARTING/ACTIVE 的租约，也不重置退避：进行中的 bring-up 不受影响。
+        """
+        n = max(0, int(account_count))
+        if n <= 0:
+            self._budget_alloc = None
+            self._budget_effective = {}
+            return None
+        mean_s, source, samples = self._lifetime_estimate(now, rows)
+        prev = self._budget_alloc
+        reason = "init"
+        if prev is not None:
+            reason = ""
+            if prev.accounts != n:
+                reason = "accounts_changed"
+            elif prev.floor != int(floor):
+                reason = "floor_changed"
+            elif prev.lifetime_source != source:
+                reason = "lifetime_source_changed"
+            elif rot.lifetime_drifted(prev.mean_lifetime_s, mean_s):
+                reason = "lifetime_drift"
+            if not reason:
+                return prev
+        safety = float(
+            self.config.budget_safety_factor or rot.DEFAULT_BUDGET_SAFETY_FACTOR
+        )
+        alloc = rot.derive_budget_allocation(
+            now,
+            n,
+            floor,
+            mean_s,
+            lifetime_source=source,
+            lifetime_samples=samples,
+            safety_factor=safety,
+            reason=reason or "init",
+        )
+        self._budget_alloc = alloc
+        # 每次重算一条日志：N、寿命（含来源/样本数/安全系数）、floor、推导值、
+        # 以及每账号**生效**值（手动优先的账号用自己写的次数）。
+        self._budget_effective = {
+            slug: int(
+                ac.budget.max_starts_24h
+                if ac.budget_starts_explicit
+                else alloc.per_account_starts
+            )
+            for slug, ac in sorted(self.account_configs.items())
+        }
+        logger.info(
+            "rotation starts budget allocated N=%s floor=%s mean_lifetime_s=%.1f "
+            "mean_lifetime_h=%.4f source=%s samples=%s safety=%.2f "
+            "starts_per_account=%s total_starts_24h=%s reason=%s effective=%s",
+            alloc.accounts,
+            alloc.floor,
+            alloc.mean_lifetime_s,
+            alloc.mean_lifetime_h,
+            alloc.lifetime_source,
+            alloc.lifetime_samples,
+            alloc.safety_factor,
+            alloc.per_account_starts,
+            alloc.total_starts_24h,
+            alloc.reason,
+            self._budget_effective,
+        )
+        return alloc
+
+    def _effective_budget(self, slug: str, mapping: AccountConfig) -> rot.Budget:
+        """账号**生效**预算：手动 written starts 优先，其余走上一步的推导值。"""
+        return rot.apply_budget_allocation(
+            mapping.budget,
+            self._budget_alloc,
+            starts_explicit=mapping.budget_starts_explicit,
+        )
 
     def _check_budget_warnings(self, now: float, accounts: list[rot.AccountView]) -> list[rot.Alert]:
         """24h 用量超 70% 或启动次数到 cap-1 → ``budget_warning``（跨阈值只发一次）。"""
@@ -1584,13 +2576,53 @@ class RotationController:
             self._pending_disk_writes.pop(path, None)
 
     def _clear_alert_windows(self, *kinds: str) -> None:
-        """清掉给定告警类型的限频游标（补位/交接成功 = 根因消失）。"""
-        changed = False
-        for kind in kinds:
-            if self._alert_repeat.pop(kind, None) is not None:
-                changed = True
+        """清掉给定告警类型的限频游标（根因已消失）。
+
+        L5R3：支持两种写法：
+
+        * 精确 kind（``successor_failed``）——清所有同 kind 的游标；
+        * ``kind:discriminator``——只清某后端/账号的那一条（例如
+          ``lease_unreachable:colab-a``）。
+
+        清理时把窗口内被抑制的条数汇总成**一条**日志，避免只看见“windows
+        cleared”而不知道压了多少条。
+        """
+        changed: list[str] = []
+        for pattern in kinds:
+            matched = [
+                key
+                for key in self._alert_repeat
+                if key == pattern or key.startswith(pattern + ":")
+            ]
+            for key in matched:
+                self._alert_repeat.pop(key, None)
+                changed.append(key)
+                suppressed = self._alert_suppressed.pop(key, None)
+                if suppressed and int(suppressed.get("count") or 0) > 0:
+                    logger.info(
+                        "rotation alert suppressed summary key=%s count=%s "
+                        "first=%.0f last=%.0f (window cleared)",
+                        key,
+                        int(suppressed.get("count") or 0),
+                        float(suppressed.get("first") or 0.0),
+                        float(suppressed.get("last") or 0.0),
+                    )
         if changed:
-            logger.info("rotation alert windows cleared kinds=%s", ",".join(kinds))
+            logger.info("rotation alert windows cleared kinds=%s", ",".join(changed))
+
+    @staticmethod
+    def _alert_repeat_key(kind: str, fields: dict[str, Any]) -> str:
+        """同一根因的限频 key：默认按 kind，带区分字段时按 kind+区分值。
+
+        旧实现所有 ``lease_unreachable`` 共用一个 kind 游标：colab-a 不可达会
+        把 colab-b 的告警也压掉 15 分钟。按 backend/account/port 拆开后才是
+        真正的“同因”去重。
+        """
+        for name in ("backend", "account", "port"):
+            value = fields.get(name)
+            if value not in (None, ""):
+                return f"{kind}:{value}"
+        return kind
 
     def _record_alert(self, kind: str, message: str, **fields: Any) -> None:
         """记一条告警；同因重复在窗口内去重/限频（L5R2：17 分钟 52 条）。
@@ -1601,22 +2633,34 @@ class RotationController:
         * ``ALERT_REPEAT_LIMITED_KINDS`` 里的 kind：窗口（默认 900s）内只留
           第一条，不管 message 是否相同（租约 id 每轮都变也算同一根因）；
           窗口过后或状态变化（补位/交接成功清游标）允许再报。
+        * 抑制的条数只累加计数，不再每 31s 打一行 ``alert suppressed``；
+          窗口结束/根因消失时输出一条带 count 的汇总。
         * 其余 kind 保持旧语义（只跟最后一条比）。
         """
         now = self.now()
         text = str(message)[:300]
         if kind in ALERT_REPEAT_LIMITED_KINDS:
-            prev = self._alert_repeat.get(kind)
+            key = self._alert_repeat_key(kind, fields)
+            prev = self._alert_repeat.get(key)
             prev_at = float((prev or {}).get("at") or 0.0)
             if prev is not None and now - prev_at < ALERT_REPEAT_WINDOW_S:
-                logger.info(
-                    "rotation alert suppressed kind=%s msg=%s (重复，距上次 %.0fs)",
-                    kind,
-                    text,
-                    max(0.0, now - prev_at),
+                stat = self._alert_suppressed.setdefault(
+                    key, {"count": 0, "first": now, "last": now}
                 )
+                stat["count"] = int(stat.get("count") or 0) + 1
+                stat["last"] = now
                 return
-            self._alert_repeat[kind] = {"at": now, "message": text}
+            suppressed = self._alert_suppressed.pop(key, None)
+            if suppressed and int(suppressed.get("count") or 0) > 0:
+                logger.info(
+                    "rotation alert suppressed summary key=%s count=%s "
+                    "first=%.0f last=%.0f",
+                    key,
+                    int(suppressed.get("count") or 0),
+                    float(suppressed.get("first") or 0.0),
+                    float(suppressed.get("last") or 0.0),
+                )
+            self._alert_repeat[key] = {"at": now, "message": text}
         if not self._alerts or self._alerts[-1].get("message") != text:
             entry = {"kind": kind, "message": text, "at": now}
             entry.update(fields)
@@ -1646,6 +2690,21 @@ class RotationController:
                     # 探活 degraded：bridge 已停接新会话、旧会话还能续；
                     # 有 READY warm 时提前交接（不再等 lead 窗口）。
                     degraded=bool(rec.get("degraded")),
+                    # L5R3：LOST = 探活/relay 确认执行端已不在；FAILED 只有
+                    # 在“曾经 READY”（started 非空）时才算死亡，否则是拉起
+                    # 失败（两类退避必须分开）。
+                    # 判定依据是“是否曾经 READY”（started 非空），不是
+                    # 状态名：bootstrap 失败写 FAILED(started=None)，
+                    # starting 期间重启恢复写 LOST(started=None)，两者都是
+                    # bring-up 失败；只有 READY 之后的 LOST/FAILED 才是
+                    # runtime 死亡。
+                    death_confirmed=(
+                        rec.get("started") is not None
+                        and str(rec.get("status") or "") in (rot.FAILED, rot.LOST)
+                    ),
+                    # 历史哨兵字段：只读回供审计；排空豁免只认 marker，plan 不据它启用。
+                    sentinel=bool(rec.get("sentinel")),
+                    skip_drain=bool(rec.get("skip_drain")),
                 )
             )
         return views
@@ -1668,12 +2727,22 @@ class RotationController:
             return []
 
     def _account_views(
-        self, now: float, raw_accounts: list[Any] | None = None
+        self,
+        now: float,
+        raw_accounts: list[Any] | None = None,
+        rows: list[dict[str, Any]] | None = None,
     ) -> tuple[list[rot.AccountView], list[str]]:
+        """账号视图（含**动态推导**的 starts 预算）。
+
+        顺序很重要：先解析映射得到实际账号数 N（手动映射 + 自动映射都算），
+        再用 N + 生效 floor + 滚动寿命估计重算每账号 starts 额度，最后才
+        造视图——否则本轮用的还是上一轮 N 的额度（账号增减要**立即生效**）。
+        重算只影响本 tick 之后的分配判定，不打断已在进行的 bring-up。
+        """
         if raw_accounts is None:
             raw_accounts = self._raw_accounts()
-        views: list[rot.AccountView] = []
         unmapped: list[str] = []
+        mapped: list[tuple[str, Any, AccountConfig]] = []
         for acc in raw_accounts:
             slug = str(_account_field(acc, "slug", "") or "")
             if not slug:
@@ -1684,8 +2753,23 @@ class RotationController:
                 # 但要写进状态文件让运维看到，而不是静默丢掉。
                 unmapped.append(slug)
                 continue
+            mapped.append((slug, acc, mapping))
+        n = sum(
+            1
+            for _slug, acc, _mapping in mapped
+            if bool(_account_field(acc, "enabled", True))
+        )
+        floor = rot.starts_budget_floor(
+            n, int(getattr(self.config.pool, "min_serving", 0) or 0)
+        )
+        self._refresh_budget_allocation(now, n, floor, rows)
+        views: list[rot.AccountView] = []
+        for slug, acc, mapping in mapped:
             ledger = self._ledgers.setdefault(slug, rot.UsageLedger())
             backoff = self._backoff.get(slug) or {}
+            death_backoff = self._death_backoff.get(slug) or {}
+            budget = self._effective_budget(slug, mapping)
+            self._budget_effective[slug] = int(budget.max_starts_24h)
             views.append(
                 rot.AccountView(
                     slug=slug,
@@ -1695,12 +2779,30 @@ class RotationController:
                     consecutive_failures=int(_account_field(acc, "consecutive_failures", 0) or 0),
                     last_used=_account_field(acc, "last_used"),
                     usage=ledger.snapshot(now),
-                    budget=mapping.budget,
+                    budget=budget,
                     backoff_until=float(backoff.get("until") or 0.0),
                     backoff_failures=int(backoff.get("failures") or 0),
+                    death_backoff_until=float(death_backoff.get("until") or 0.0),
                 )
             )
         return views, unmapped
+
+    def _creates_last_hour(self, now: float, rows: list[dict[str, Any]]) -> int:
+        """近 1 小时实际创建（allocate/bootstrap）的租约条数（P0-1）。
+
+        口径是租约存储的 ``created``：进程重启后不需要内存计数器，也不依赖
+        事件文件；``created`` 在未来的少量时钟抖动（<=60s）照常计入。
+        """
+        window = 3600.0
+        count = 0
+        for row in rows:
+            created = row.get("created")
+            if isinstance(created, bool) or not isinstance(created, (int, float)):
+                continue
+            age = float(now) - float(created)
+            if -60.0 <= age <= window:
+                count += 1
+        return count
 
     def _settle_ledgers(self, rows: list[dict[str, Any]]) -> None:
         """租约终态后按实际存活时长结算进用量账本（24h/7d 预算的输入）。"""
@@ -2401,12 +3503,17 @@ class RotationController:
         self._consume_executor_events(now)
         raw_accounts = self._raw_accounts()
         self._resolve_accounts(now, raw_accounts)
+        # 分配完再对账一次：已持久化端口若被外部进程占用（宿主 nginx stream 的
+        # Xray 入站等），自动映射改派 + 持久化，手动映射只告警。启动首 tick
+        # 必跑；之后随映射文件变化/固定间隔复查。放在迁移验证之前：迁移目标
+        # 端口不能指向刚被改派掉的端口。
+        self._reconcile_port_assignments(now)
         # primary 端口迁移只在它没有 holding 租约时生效（下一次换租约前）；
         # 放在 _resolve_accounts 之后：pending 迁移是本轮才登记时，同一轮就能
         # 下发 relay 策略 + 探活验证，不用干等一个 tick。
         self._activate_pending_migrations(now, rows)
         self._update_bringup_backoff(now, leases)
-        accounts, unmapped = self._account_views(now, raw_accounts)
+        accounts, unmapped = self._account_views(now, raw_accounts, rows)
         active = self._pick_active_view(leases)
         # 负载快照先算：可达性判定（探活）和 weight_inputs 共用同一份快照，
         # 容量口径不能与 proxy 权重口径矛盾（L5R2：serviceable=4 而 colab-a
@@ -2426,6 +3533,8 @@ class RotationController:
                 )
         # 容量口径：以**实际映射到 backend 的启用账号数**为准（不是写死的 4）；
         # serviceable 只算**可达**租约，不可达仍算“缺口”→ min_serving 继续补位。
+        # P0-1：近 1h 实际创建条数（按租约存储的 created 统计，重启后仍准）。
+        creates_last_hour = self._creates_last_hour(now, rows)
         enabled_accounts = sum(1 for acc in accounts if acc.enabled)
         plan_cfg_for_capacity = (
             self.config if self.config.enabled else replace(self.config, enabled=True)
@@ -2436,7 +3545,29 @@ class RotationController:
             "max_serving": rot.max_serving(enabled_accounts),
             "serviceable": len(rot.serviceable_leases(leases, unreachable)),
             "unreachable": sorted(unreachable),
+            # 动态 starts 预算的生效口径（N 变化时本 tick 已重算）。
+            "starts_per_account": (
+                self._budget_alloc.per_account_starts if self._budget_alloc else 0
+            ),
+            "starts_total_24h": (
+                self._budget_alloc.total_starts_24h if self._budget_alloc else 0
+            ),
+            # P0-1：全局创建速率熔断的输入（近 1h 实际创建条数 / 上限）。
+            "creates_last_hour": creates_last_hour,
+            "max_creates_per_hour": int(self.config.max_creates_per_hour or 0),
         }
+        # 容量已回到下限 = min_serving_unmet 的根因消失，清掉限频游标；
+        # 下次真掉下去要能立即再报，而不是继续被上一次的 900s 窗口压住。
+        if self._capacity["serviceable"] >= self._capacity["min_serving"]:
+            self._clear_alert_windows("min_serving_unmet")
+        # 可达性恢复的后端也清掉自己的 lease_unreachable 游标（按 backend 拆）。
+        if self._alert_repeat:
+            for key in list(self._alert_repeat):
+                if not key.startswith("lease_unreachable:"):
+                    continue
+                backend = key.split(":", 1)[1]
+                if backend not in unreachable:
+                    self._clear_alert_windows(key)
         sessions = self._active_sessions(active)
         if list_failed:
             # 租约列表读不到时绝不能按“空列表”决策——plan 会以为没有
@@ -2457,6 +3588,7 @@ class RotationController:
                 rescued_leases=self._rescued_leases,
                 backend_load=backend_load,
                 unreachable_backends=unreachable,
+                creates_last_hour=creates_last_hour,
             )
         if not list_failed:
             # 软预算预警复用 alerts：跨阈值只发一次，不阻断分配。
@@ -2577,6 +3709,22 @@ class RotationController:
             kept.status,
         )
 
+    def _budget_block_reason(self, account: str, now: float) -> str:
+        """执行 CreateLease 前的预算兜底（P0-2）：预算不足返回原因。
+
+        plan 层已经过滤过预算，但 plan 只是计划：执行时可能已经跨过多轮
+        create（同一 tick 多条动作）、账本可能已被别的路径推进，或者手动/
+        旧版本 plan 注入了账号。这里按**当前**账本 + 生效预算再卡一次，
+        保证池补位 / warm / active 接班都无法绕过 max_starts_24h /
+        max_hours_24h / max_hours_7d。
+        """
+        mapping = self.account_configs.get(account)
+        if mapping is None:
+            return ""
+        budget = self._effective_budget(account, mapping)
+        ledger = self._ledgers.setdefault(account, rot.UsageLedger())
+        return rot.budget_exhausted_reason(ledger.snapshot(now), budget, self.config) or ""
+
     def _execute_one(
         self,
         action: Any,
@@ -2587,6 +3735,20 @@ class RotationController:
         mgr = self.lease_manager
         detail: dict[str, Any] = {}
         if isinstance(action, rot.CreateLease):
+            blocked = self._budget_block_reason(action.account, now)
+            if blocked:
+                logger.warning(
+                    "rotation create blocked by budget account=%s role=%s reason=%s",
+                    action.account,
+                    action.role,
+                    blocked,
+                )
+                self._record_alert(
+                    "budget_blocked",
+                    f"账号 {action.account} 预算不足，拒绝创建 {action.role}：{blocked}",
+                    account=action.account,
+                )
+                return
             rec = mgr.create(
                 action.account, name=action.backend, role=action.role, ttl_s=action.ttl_s
             )
@@ -2634,6 +3796,7 @@ class RotationController:
                     self._resolve_proxy_target(plan.active.name, plan.active.account), now
                 )
         elif isinstance(action, rot.Promote):
+            view = (before or {}).get(action.lease_id)
             rec = mgr.promote(action.lease_id)
             detail = {
                 "lease_id": action.lease_id,
@@ -2642,8 +3805,12 @@ class RotationController:
                 "status_after": (rec or {}).get("status"),
             }
             self._set_proxy_target(action.backend, now)
-            # 交接成功 = 状态变化：清掉同因告警的限频游标，下次真出事立即再报。
-            self._clear_alert_windows("successor_failed", "successor_stuck", "min_serving_unmet")
+            # 只有“warm 后继接管”才算 successor 根因消失。pool 成员被提拔成
+            # active 是容量接管，不证明 successor 选号/拉起链路恢复；旧实现
+            # 无条件清窗，L5R3 02:47:41 的“windows cleared”就是这么把
+            # successor_failed 的 900s 窗口重置掉的（02:48:12 又报一条）。
+            if view is not None and view.role == rot.ROLE_WARM:
+                self._clear_alert_windows("successor_failed", "successor_stuck")
         elif isinstance(action, rot.FallbackRescue):
             # 临期且后继无望：best-effort 抢救工作区，不动租约、不切代理。
             self._rescue_lease(action.lease_id, before or {}, trigger="fallback")
@@ -2852,6 +4019,9 @@ class RotationController:
                 "unassign_after_s": self.config.unassign_after_s,
                 "min_interval_s": self.config.min_interval_s,
                 "min_window_s": self.config.min_window_s,
+                "budget_safety_factor": self.config.budget_safety_factor,
+                "max_creates_per_hour": self.config.max_creates_per_hour,
+                "reserved_ports": list(self.config.reserved_ports),
                 "pool": asdict(self.config.pool),
             },
             "proxy": {
@@ -2865,6 +4035,15 @@ class RotationController:
                 "generation": self._proxy_generation,
             },
             "capacity": dict(self._capacity),
+            # 端口对账（ROOTFIX-PORTFIX）：预留端口 + 最近一次复核结果。
+            "reserved_ports": list(self.config.reserved_ports),
+            "port_reconcile": dict(self._port_reconcile),
+            # 动态 starts 预算：最近一次推导的输入/输出 + 每账号生效额度。
+            # N 变化或寿命漂移 >±20% 时在这里看到新的 reason。
+            "budget_allocation": (
+                self._budget_alloc.as_dict() if self._budget_alloc else None
+            ),
+            "effective_starts_budget": dict(sorted(self._budget_effective.items())),
             "account_backends": {
                 slug: {"backend": ac.backend, "port": ac.port}
                 for slug, ac in sorted(self.account_configs.items())
@@ -2874,8 +4053,17 @@ class RotationController:
             "bringup_backoff": {
                 slug: dict(entry) for slug, entry in sorted(self._backoff.items())
             },
+            "death_backoff": {
+                slug: dict(entry) for slug, entry in sorted(self._death_backoff.items())
+            },
+            "short_lived_backoff": {
+                slug: dict(entry) for slug, entry in sorted(self._short_lived.items())
+            },
             "budget_alert_keys": sorted(k for k, on in self._budget_alert_keys.items() if on),
             "alert_repeat": {k: dict(v) for k, v in sorted(self._alert_repeat.items())},
+            "alert_suppressed": {
+                k: dict(v) for k, v in sorted(self._alert_suppressed.items())
+            },
             "executor_events": {
                 "path": str(self.executor_events_path()),
                 "offset": self._events_offset,
@@ -2927,6 +4115,9 @@ class RotationController:
                 "unassign_after_s": self.config.unassign_after_s,
                 "min_interval_s": self.config.min_interval_s,
                 "min_window_s": self.config.min_window_s,
+                "budget_safety_factor": self.config.budget_safety_factor,
+                "max_creates_per_hour": self.config.max_creates_per_hour,
+                "reserved_ports": list(self.config.reserved_ports),
                 "pool": asdict(self.config.pool),
             },
             "proxy": {
@@ -2947,6 +4138,10 @@ class RotationController:
             "alerts": list(self._alerts),
             "unmapped_accounts": [],
             "config_warnings": list(self._config_warnings),
+            "budget_allocation": (
+                self._budget_alloc.as_dict() if self._budget_alloc else None
+            ),
+            "effective_starts_budget": dict(sorted(self._budget_effective.items())),
             "usage": {},
             "usage_detail": {},
             "settled_leases": sorted(self._settled),

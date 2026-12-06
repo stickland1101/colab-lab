@@ -68,6 +68,13 @@ SETTINGS: list[tuple[str, str, str, str, str]] = [
     ),
     ("COLAB_LEASE_SESSION_MEM_MB", "int", "300", "每个 codeg 会话的内存预算（MiB）", "admin_app"),
     (
+        "COLAB_LEASE_SUSPEND_TTL",
+        "str",
+        "2h",
+        "断线会话冻结保活时长（Go duration；注入 -session-suspend-ttl）",
+        "admin_app, executor_lease",
+    ),
+    (
         "ADMIN_PASS",
         "str",
         "（空：启动时要求 --password 或交互输入）",
@@ -221,6 +228,11 @@ def log_console() -> bool | None:
 
 def lease_session_mem_mb() -> int:
     return env_int("COLAB_LEASE_SESSION_MEM_MB", 300, min=1)
+
+
+def lease_suspend_ttl() -> str:
+    """执行端冻结保活时长（Go duration）。默认 2h，过夜停放少走冷恢复。"""
+    return env_str("COLAB_LEASE_SUSPEND_TTL", "2h") or "2h"
 
 
 def admin_password() -> str | None:

@@ -26,6 +26,7 @@ SESSION_MEM_MB = @@SESSION_MEM_MB@@
 SESSION_IDLE = @@SESSION_IDLE@@
 TIMEOUT = @@TIMEOUT@@
 DETACH_GRACE = @@DETACH_GRACE@@
+SUSPEND_TTL = @@SUSPEND_TTL@@
 LOG = @@LOG@@
 PIDFILE = @@PIDFILE@@
 RELAY_TOKEN = @@RELAY_TOKEN@@
@@ -566,11 +567,17 @@ def ensure_roots():
 
 
 def start_bridge():
+    # 远端 env 优先于控制面下发的默认值：运维仍可只改
+    # BRIDGE_SESSION_SUSPEND_TTL 调整冻结窗口，无需重渲染租约。
+    suspend_ttl = os.environ.get("BRIDGE_SESSION_SUSPEND_TTL") or SUSPEND_TTL
     args = [BRIDGE_BIN, "serve", "-connect", RELAY, "-name", NAME,
             "-roots", ROOTS, "-max-jobs", str(MAX_JOBS),
             "-max-sessions", str(MAX_SESSIONS), "-session-idle", SESSION_IDLE,
             "-session-mem-mb", str(SESSION_MEM_MB),
-            "-timeout", TIMEOUT, "-session-detach-grace", DETACH_GRACE]
+            "-timeout", TIMEOUT, "-session-detach-grace", DETACH_GRACE,
+            # 冻结保活时长：过夜停放少走冷恢复。默认 2h，可被
+            # COLAB_LEASE_SUSPEND_TTL / 控制面 --lease-suspend-ttl 覆盖。
+            "-session-suspend-ttl", suspend_ttl]
     env = os.environ.copy()
     env["BRIDGE_TOKEN"] = RELAY_TOKEN
     # 运行时租约：执行端 /v1/health 会把它自报给控制面，调度器据此做
@@ -620,6 +627,53 @@ print("__BRIDGE_LINKS__", links_made)
 print("__BRIDGE_CLEANUP__", cleaned)
 print("__BRIDGE_REAP__", json.dumps(reap_state, sort_keys=True))
 print("__BRIDGE_BOOTSTRAP__ ok")
+'''
+
+_BLOCKING_BOOTSTRAP_SUFFIX = r'''
+
+BOOTSTRAP_BLOCKING_DEFAULT = @@BOOTSTRAP_BLOCKING_DEFAULT@@
+
+
+def _bridge_pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _bridge_log_tail():
+    try:
+        with open(LOG, "r", errors="replace") as f:
+            return f.read()[-800:]
+    except OSError:
+        return ""
+
+
+def wait_for_bridge(pid):
+    blocking = str(os.environ.get("BRIDGE_BOOTSTRAP_BLOCKING", "1" if BOOTSTRAP_BLOCKING_DEFAULT else "0")).lower()
+    if blocking not in ("1", "true", "yes", "on"):
+        return
+    while _bridge_pid_alive(pid):
+        time.sleep(30)
+        if _bridge_pid_alive(pid):
+            print("__BRIDGE_HEARTBEAT__", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "pid=" + str(pid), flush=True)
+    tail = _bridge_log_tail()
+    print("__BRIDGE_EXIT__ pid=" + str(pid) + " log_tail=" + tail, flush=True)
+    raise SystemExit(2)
+
+
+wait_for_bridge(pid)
+'''
+
+# Standalone second-stage blocking cell (F3): after _bootstrap's first cell
+# has started serve and the lease has already migrated STARTING->ACTIVE, this
+# header restores the names the suffix assumes in the bootstrap cell
+# (os/time/LOG/pid) on the same live kernel, then the same suffix follows.
+_BLOCKING_WAIT_TEMPLATE = r'''
+import os, time
+LOG = @@LOG@@
+pid = @@PID@@
 '''
 
 _KILL_TEMPLATE = r"""

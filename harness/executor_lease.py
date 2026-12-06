@@ -50,7 +50,11 @@ from pathlib import Path
 from typing import Any
 
 import config
+import provider_status as pstatus
+import survival_log
 from colab_templates import (
+    _BLOCKING_BOOTSTRAP_SUFFIX,
+    _BLOCKING_WAIT_TEMPLATE,
     _BOOTSTRAP_TEMPLATE,
     _KILL_TEMPLATE,
     _PROBE_TEMPLATE,
@@ -86,7 +90,7 @@ DEFAULT_DISPLAY_ACCELERATOR = "CPU"
 DEFAULT_RELAY_URL = "wss://colab-relay.stickland.top/v1/tunnel/register"
 DEFAULT_NAME = "colab"
 DEFAULT_ROOTS = "/work,/tmp,/content"
-DEFAULT_PI_PACKAGE = "@earendil-works/pi-coding-agent@1.5.2"
+DEFAULT_PI_PACKAGE = "@earendil-works/pi-coding-agent@1.8.0"
 DEFAULT_TTL_S = 6 * 3600
 BOOTSTRAP_TIMEOUT_S = 900
 #: 探活参数可由 COLAB_LEASE_PROBE_* 环境变量覆盖（见 config.py）；非法值
@@ -143,6 +147,9 @@ MAX_ERROR_CHARS = 500
 #: Colab 用 notebook hash 识别“同一个 runtime 申请”。必须稳定，否则每次恢复都会
 #: 新开一份 runtime；命名空间和 GPU provider 区分开，避免误复用 GPU runtime。
 LEASE_NBH_PREFIX = "bridge-lease"
+#: 只读列举 runtime 分配的 Colab 前端主机（与 probe_assign.WEB_HOST 同一实测结论：
+#: /tun/m/* 只挂在网页前端，不在 pa.googleapis.com）。
+COLAB_WEB_HOST = "https://colab.research.google.com"
 _ALLOC_LOCK = threading.Lock()
 
 
@@ -206,6 +213,10 @@ class LeaseConfig:
     """非敏感配置。真正的 token 永远由 token_for 在运行时取。"""
 
     def __post_init__(self) -> None:
+        if self.blocking_maintenance_policy not in ("queue", "interrupt", "bridge"):
+            raise ValueError(
+                "blocking_maintenance_policy 只能是 queue/interrupt/bridge"
+            )
         # name / pi_package 会渲染进 Colab 侧模板的 shell 命令行，创建时即
         # 做白名单校验（见 validate_lease_name / validate_npm_package）。
         validate_lease_name(self.name)
@@ -224,6 +235,10 @@ class LeaseConfig:
     session_idle: str = "45m"
     timeout: str = "1h"
     detach_grace: str = "90s"
+    #: 断线宽限期过后把仍存活的会话 SIGSTOP 冻结多久。Colab 执行端默认 2h：
+    #: 过夜停放尽量走冻结点恢复，少走冷启动；执行端仍可用 env
+    #: BRIDGE_SESSION_SUSPEND_TTL 覆盖（Colab 侧这里通过 -session-suspend-ttl 注入）。
+    suspend_ttl: str = "2h"
     #: 控制面本地二进制（同时用于计算 sha256）；Colab 侧通过 bridge_url 下载。
     bridge_path: str = ""
     bridge_url: str = ""
@@ -244,6 +259,16 @@ class LeaseConfig:
     reap_enforce: bool = False
     reap_min_age_s: int = 900
     bootstrap_timeout_s: int = BOOTSTRAP_TIMEOUT_S
+    #: 实验开关：生成的 bootstrap 默认仍立即返回；远端环境变量
+    #: BRIDGE_BOOTSTRAP_BLOCKING=1 可独立开启等待循环。启用此配置时，
+    #: _bootstrap 首阶段只启 serve、ACTIVE 后同 kernel 发独立 wait cell，
+    #: _restart_serve 也不再 300s 封顶；二者等待请求超时均按
+    #: bootstrap_blocking_timeout_s（默认 13h）拉长，避免旧上限截断实验。
+    bootstrap_blocking: bool = False
+    bootstrap_blocking_timeout_s: int = 13 * 3600
+    #: 阻塞 bootstrap 时维护 cell 的显式处置选项。queue 保持现有
+    #: execute_code 调用链和顺序；其余策略留给后续实验实现，默认不改变维护语义。
+    blocking_maintenance_policy: str = "queue"
     ttl_s: float | None = DEFAULT_TTL_S
     monitor_interval_s: float = MONITOR_INTERVAL_S
     probe_interval_s: float = PROBE_INTERVAL_S
@@ -256,6 +281,11 @@ class LeaseConfig:
     rotate_grace_s: int = ROTATE_GRACE_S
     #: 新租约就绪后从控制面工作目录同步（本地 tar，不需要 ssh/远端执行端）。
     sync_workspace: bool = True
+    #: workspace sync 的生存门控（秒）：只有 role=active 且已存活超过
+    #: 这个时长才同步。Google 侧约 300s 回收空闲 runtime，短命租约上
+    #: 白传整份工作区（245MB→base64 分片）纯属浪费，而且会把 bootstrap
+    #: 线程占住。pool/warm 一律跳过（打 workspace_sync_skip）。
+    sync_min_age_s: float = 900.0
     workspace_src_root: str = WORKSPACE_SRC_ROOT
     workspace_chunk_chars: int = WORKSPACE_CHUNK_CHARS
     #: 失败/停止时是否强制 unassign。默认 False，见模块文档。
@@ -311,6 +341,75 @@ def default_start_keepalive(token: str, endpoint: str):
     return _runtime().start_keepalive(token, endpoint)
 
 
+def _assignment_from_entry(entry: Any) -> dict[str, Any]:
+    """把 /tun/m/assignments 的一项翻译成 allocate_runtime 同款 dict。"""
+    if not isinstance(entry, dict):
+        return {}
+    proxy = entry.get("runtimeProxyInfo") or entry.get("runtime_proxy_info") or {}
+    if not isinstance(proxy, dict):
+        proxy = {}
+    endpoint = entry.get("endpoint") or ""
+    return {
+        "endpoint": str(endpoint),
+        "proxy_url": str(proxy.get("url") or entry.get("proxy_url") or ""),
+        "proxy_token": str(proxy.get("token") or entry.get("proxy_token") or ""),
+        # 只读复用标记：_recover 不会因此 unassign（没有新建 runtime）。
+        "reused": True,
+    }
+
+
+def default_allocate_existing(
+    token: str,
+    accelerator: str,
+    notebook_hash: str | None = None,
+    *,
+    endpoint: str = "",
+    timeout: int = 20,
+) -> dict[str, Any]:
+    """**只读**查账号当前分配的 runtime（绝不 POST 新建）。
+
+    P0-3：恢复路径不能再 allocate（那会新建 runtime，把一个“只是重启了
+    admin”的状态变成第二个占槽位的 runtime）。这里 GET /tun/m/assignments，
+    只返回与期望 ``endpoint`` 匹配的那一条；没有匹配返回 ``{}``，由调用方
+    判定 lost。HTTP 非 200 抛异常（无法确认 = 不建），由 _recover 当恢复失败。
+    """
+    import requests
+
+    try:
+        r = requests.get(
+            f"{COLAB_WEB_HOST}/tun/m/assignments",
+            params={"authuser": "0"},
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json",
+                "X-Colab-Client-Agent": "colab-lab-lease-recover",
+            },
+            timeout=timeout,
+        )
+    except Exception as exc:  # noqa: BLE001 - requests 异常类型很多，统一包装
+        raise RuntimeError(f"assign 只读查询失败：{type(exc).__name__}") from exc
+    if r.status_code != 200:
+        raise RuntimeError(f"assign 只读查询失败：HTTP {r.status_code}")
+    body = r.text or ""
+    if body.startswith(")]}'"):
+        body = body[body.index("\n") + 1 :]
+    try:
+        doc = json.loads(body)
+    except (ValueError, TypeError):
+        return {}
+    entries = doc.get("assignments") if isinstance(doc, dict) else None
+    if not isinstance(entries, list):
+        return {}
+    want = str(endpoint or "")
+    for entry in entries:
+        assignment = _assignment_from_entry(entry)
+        if not assignment:
+            continue
+        if want and assignment.get("endpoint") == want:
+            return assignment
+    return {}
+
+
 class _RefreshingKeepalive:
     """每 60s 重新取账号 token 再 ping Colab keep-alive。
 
@@ -333,12 +432,14 @@ class _RefreshingKeepalive:
         self._last_status = 0
         self._thread = _t.Thread(target=self._run, name="lease-keepalive", daemon=True)
         self._thread.start()
-
     def _run(self) -> None:
         import requests
         from mcp_server_colab_exec import colab_runtime as cr
 
+        prev_ok = True
+        failures = 0
         while not self._event.is_set():
+            status = 0
             try:
                 tok = self._token_for(self._account) or self._initial
                 headers = cr._colab_headers(tok, {"X-Colab-Tunnel": "Google"})
@@ -348,9 +449,42 @@ class _RefreshingKeepalive:
                     params={"authuser": "0"},
                     timeout=15,
                 )
-                self._last_status = r.status_code
+                status = int(r.status_code)
+                self._last_status = status
             except Exception:  # noqa: BLE001 - keepalive 失败不该杀掉租约线程
-                pass
+                status = 0
+            # 保活只看状态码：200→非 200（或被回收/网络错）立即告警；持续
+            # 失败到第 3 次再告一次（不刷屏）；恢复 200 打 info。
+            if status == 200:
+                if not prev_ok:
+                    logger.info(
+                        "lease keepalive recovered account=%s endpoint=%s "
+                        "consecutive_failures=%d",
+                        self._account,
+                        self._endpoint,
+                        failures,
+                    )
+                prev_ok = True
+                failures = 0
+            else:
+                failures += 1
+                if prev_ok:
+                    logger.warning(
+                        "lease keepalive unhealthy account=%s endpoint=%s status=%s",
+                        self._account,
+                        self._endpoint,
+                        status or "error",
+                    )
+                elif failures == 3:
+                    logger.warning(
+                        "lease keepalive failing account=%s endpoint=%s "
+                        "consecutive_failures=%d status=%s",
+                        self._account,
+                        self._endpoint,
+                        failures,
+                        status or "error",
+                    )
+                prev_ok = False
             self._event.wait(60)
 
     def set(self) -> None:
@@ -514,11 +648,21 @@ def load_artifacts(path: str = "") -> dict[str, Any]:
 
 
 def _pi_version_from_package(package: str) -> str:
-    """从 @scope/pi-coding-agent@1.5.2 提取 1.5.2；取不到返回空。"""
-    import re as _re
+    """从 @scope/pi-coding-agent@x.y.z 提取版本号；取不到返回空。
 
-    m = _re.search(r"@(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)$", package.strip())
-    return m.group(1) if m else ""
+    PLUG-PROVIDER lane 起实现抽到 ``provider_bootstrap.pi_version_from_package``
+    共享（语义不变，原正则一字未改）；此处保留同名入口兼容存量调用与测试。
+    懒导入避免与 provider_bootstrap 的模块级导入成环。
+    """
+    try:
+        from provider_bootstrap import pi_version_from_package
+
+        return pi_version_from_package(package)
+    except Exception:  # noqa: BLE001 — 共享模块不可用时退回原实现，绝不改语义
+        import re as _re
+
+        m = _re.search(r"@(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)$", package.strip())
+        return m.group(1) if m else ""
 
 
 # 用 .replace 而不是 f-string：脚本里本身有大量 {}，f-string 可读性太差。
@@ -535,7 +679,8 @@ def _render(template: str, values: dict[str, Any]) -> str:
 
 
 def build_bootstrap(
-    cfg: LeaseConfig, relay_token: str, lease_id: str = "", expires_at: float | None = None
+    cfg: LeaseConfig, relay_token: str, lease_id: str = "", expires_at: float | None = None,
+    *, include_blocking_wait: bool = True,
 ) -> str:
     """生成 Colab 侧执行的 Python。**只在内存里存在，不落 state/日志。**
 
@@ -552,7 +697,7 @@ def build_bootstrap(
             "links": [],
         }
     )
-    return _render(
+    rendered = _render(
         _BOOTSTRAP_TEMPLATE,
         {
             "BRIDGE_URL": cfg.bridge_url,
@@ -567,6 +712,7 @@ def build_bootstrap(
             "SESSION_IDLE": cfg.session_idle,
             "TIMEOUT": cfg.timeout,
             "DETACH_GRACE": cfg.detach_grace,
+            "SUSPEND_TTL": cfg.suspend_ttl,
             "LOG": cfg.log_path,
             "PIDFILE": cfg.pid_path,
             "RELAY_TOKEN": relay_token,
@@ -579,10 +725,45 @@ def build_bootstrap(
             "LINKS": manifest.get("links") or [],
             "REAP_ENFORCE": bool(cfg.reap_enforce),
             "REAP_MIN_AGE": int(cfg.reap_min_age_s),
+            "BOOTSTRAP_BLOCKING_DEFAULT": bool(cfg.bootstrap_blocking),
             "RUNTIME_ID": lease_id,
             "LEASE_EXPIRES": int(expires_at or 0),
             "ACCELERATOR": cfg.display_accelerator,
         },
+    )
+    # V1 裁决已定：默认渲染恒追加后缀（env 开关可覆盖渲染默认，字节不一致
+    # 但默认关时 wait_for_bridge 立即返回）。include_blocking_wait=False 只
+    # 用于阻塞配置下 _bootstrap 的首阶段 cell：该 cell 只启动 serve 并
+    # 返回，等待由同 kernel 的第二阶段独立 wait cell 承担（见
+    # build_blocking_wait_script），这样 STARTING->ACTIVE 迁移不会被
+    # 最长 13h 的等待 cell 卡住。默认 True 保持既有渲染/默认关行为不变。
+    if include_blocking_wait:
+        rendered += _render(
+            _BLOCKING_BOOTSTRAP_SUFFIX,
+            {"BOOTSTRAP_BLOCKING_DEFAULT": bool(cfg.bootstrap_blocking)},
+        )
+    return rendered
+
+
+def build_blocking_wait_script(cfg: LeaseConfig, pid: Any) -> str:
+    """生成第二阶段阻塞等待 cell（F3，与首阶段 bootstrap 同一 live kernel）。
+
+    只依赖 ``@@LOG@@``/``@@PID@@`` 与公共后缀：后缀里的
+    ``wait_for_bridge`` 仍先读远端 ``BRIDGE_BOOTSTRAP_BLOCKING``，env 显式
+    关闭时立即返回（与首阶段渲染同一 env 语义）；env 未设时渲染默认
+    ``True`` 使本 cell 进入心跳等待。pid 取首阶段 ``__BRIDGE_PID__``
+    marker，非法值原样传入（远端 int() 失败即走退出路径，与后缀既有
+    语义一致）。
+    """
+    try:
+        pid_value: Any = int(pid)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        pid_value = pid
+    header = _render(
+        _BLOCKING_WAIT_TEMPLATE, {"LOG": cfg.log_path, "PID": pid_value}
+    )
+    return header + _render(
+        _BLOCKING_BOOTSTRAP_SUFFIX, {"BOOTSTRAP_BLOCKING_DEFAULT": True}
     )
 
 
@@ -614,6 +795,7 @@ class LeaseManager:
         unassign: Callable[[str, str], Any] | None = None,
         workspace_fetch: Callable[[], bytes] | None = None,
         now: Callable[[], float] | None = None,
+        allocate_existing: Callable[..., dict[str, Any]] | None = None,
     ) -> None:
         self.store = store
         self.token_for = token_for
@@ -621,6 +803,10 @@ class LeaseManager:
         self.relay_token = relay_token or ""
         self.cfg = config or LeaseConfig()
         self.allocate = allocate or default_allocate
+        #: P0-3：恢复路径只用这个**只读**查活回调；即使生产 allocate 被注入，
+        #: _recover 也不会调用它。（测试注入 allocate 不再能证明恢复性创建，
+        #: 必须显式给 allocate_existing。）
+        self.allocate_existing = allocate_existing or default_allocate_existing
         self.start_keepalive = start_keepalive or default_start_keepalive
         self._custom_start_keepalive = start_keepalive is not None
         self.create_session = create_session or default_create_session
@@ -644,6 +830,11 @@ class LeaseManager:
         self._probe_wake = threading.Event()
         self._monitor: threading.Thread | None = None
         self._probing: set[str] = set()
+        #: 探活成功计数器：每 10 次成功打一条汇总（P0 观测补齐，不刷屏）。
+        self._probe_ok: dict[str, int] = {}
+        #: workspace sync 正在跑的租约：monitor 每 30s 扫一遍，防止年龄到达
+        #: sync_min_age_s 后重复 spawn 上传线程。
+        self._syncing: set[str] = set()
         #: RotationController 接管后为 True：_monitor_loop 不再跑旧的
         #: maybe_rotate（单租约“停旧建新”），避免两套轮换互相打架。
         #: 回退：把控制器停掉（enabled=false）并把本标志置回 False，
@@ -845,6 +1036,30 @@ class LeaseManager:
                 # 公开视图写失败不能影响租约本身；ValueError 只会来自
                 # 非有限数（旧记录），宁可本轮不发布也不写坏契约文件。
                 pass
+            # 统一 provider 状态发布（冻结契约）：与公开视图同一拍、同一锁内
+            # 顺带写 provider-status/colab.json；事件由快照差分生成
+            # （onboard/register/drain/offboard/health），失败静默不影响租约。
+            try:
+                pstatus.publish_status(
+                    "colab",
+                    kind="leased",
+                    backends=[
+                        {
+                            "name": row["backend"],
+                            "state": row["status"],
+                            "health_ok": not row["degraded"] and row["probe_failures"] == 0,
+                            "sessions": {"active": 0, "max": int(getattr(self.cfg, "max_sessions", 0) or 0)},
+                            "lease": {"role": row["role"], "expires_at": row["expires_at"]},
+                            "instance_id": row["id"],
+                        }
+                        for row in rows
+                    ],
+                    preferred=str(Path(path).expanduser().parent),
+                    now=float(self.now()),
+                    logger=logger,
+                )
+            except Exception:  # noqa: BLE001 — 状态发布失败不能影响租约本身
+                pass
 
     # —— 创建 ——
 
@@ -935,6 +1150,14 @@ class LeaseManager:
                 self._cancel.pop(lease_id, None)
                 raise
         self._publish()
+        survival_log.record(
+            "colab",
+            account,
+            lease_id,
+            survival_log.EVENT_REGISTER_START,
+            {"name": lease_name, "role": role, "accelerator": self.cfg.display_accelerator},
+            ts=now,
+        )
         if async_:
             self._spawn(self._bootstrap, lease_id, account)
         else:
@@ -951,6 +1174,14 @@ class LeaseManager:
 
     def mark_draining(self, lease_id: str) -> dict[str, Any]:
         """把 active 租约标为 draining：不再接新流量，只等在跑的排空。"""
+        survival_log.record(
+            "colab",
+            (self.get(lease_id) or {}).get("account") or "",
+            lease_id,
+            survival_log.EVENT_DRAINING,
+            {},
+            ts=self.now(),
+        )
         rec = self.get(lease_id)
         if rec.get("status") != LEASE_ACTIVE:
             raise LeaseBadState(
@@ -994,6 +1225,14 @@ class LeaseManager:
                 f"只有 starting/active 租约能 promote，当前是 {rec.get('status')}",
                 "lease_bad_state",
             )
+        survival_log.record(
+            "colab",
+            rec.get("account") or "",
+            lease_id,
+            survival_log.EVENT_ACTIVE,
+            {"role": "promoted"},
+            ts=self.now(),
+        )
         return (
             self._update(
                 lease_id, role="active", draining=False, draining_since=None, updated=self.now()
@@ -1162,6 +1401,22 @@ class LeaseManager:
         if not kernel_id:
             logger.warning("workspace_sync_skip lease_id=%s reason=no-kernel", lease_id)
             return False
+        # P0-4：生存门控——只有 role=active 且存活 ≥ sync_min_age_s 才值得
+        # 传整份工作区。warm/pool 租约一个字节也不传（上传会把 bootstrap
+        # 线程和 Colab 运行时带宽耗掉，而这些租约很可能 300s 后就被回收）。
+        rec = self.store.find_lease(lease_id)
+        if rec is None:
+            logger.warning("workspace_sync_skip lease_id=%s reason=no-lease", lease_id)
+            return False
+        ok, why = self._sync_gate(rec, self.now())
+        if not ok:
+            logger.info(
+                "workspace_sync_skip lease_id=%s role=%s reason=%s",
+                lease_id,
+                rec.get("role") or "none",
+                why,
+            )
+            return False
         try:
             blob = self.workspace_fetch()
         except Exception as exc:  # noqa: BLE001
@@ -1208,6 +1463,16 @@ class LeaseManager:
                 )
                 if rc != 0:
                     raise RuntimeError(f"chunk {i // chunk} rc={rc}")
+                idx = i // chunk
+                if idx and idx % 20 == 0:
+                    logger.info(
+                        "workspace_sync_progress lease_id=%s chunks=%d sent_bytes=%d "
+                        "total_b64=%d",
+                        lease_id,
+                        idx,
+                        i + len(part),
+                        len(b64),
+                    )
             done_code = (
                 "import base64, tarfile\n"
                 "raw = open('/tmp/newapi-sync.tar.gz.b64','rb').read()\n"
@@ -1238,6 +1503,9 @@ class LeaseManager:
                 lease_id,
                 len(blob),
                 (len(b64) + chunk - 1) // chunk,
+            )
+            self._update_if(
+                lease_id, LEASE_ACTIVE, workspace_synced_at=self.now(), updated=self.now()
             )
             # P0：工作区解压成功后，尽力而为地同步 git 凭证并后台跑 npm ci。
             # 这两步失败只记 warning，不影响 sync_workspace 的返回值。
@@ -1350,10 +1618,59 @@ class LeaseManager:
         logger.info("npm_ci_started lease_id=%s log=%s", lease_id, NPM_CI_LOG)
         return True
 
+    def _sync_gate(self, rec: dict[str, Any], now: float) -> tuple[bool, str]:
+        """workspace sync 生存门控：role=active 且年龄 ≥ sync_min_age_s。
+
+        返回 ``(ok, reason)``，reason 直接进 ``workspace_sync_skip`` 日志。
+        年龄用``started``（bootstrap 完成时刻），回退 ``created``；两者缺失
+        按“年龄 0”处理（不放行），宁可晚传也不给刚建好的租约白传 245MB。
+        """
+        role = str(rec.get("role") or "")
+        if role != "active":
+            return False, f"role={role or 'none'}"
+        min_age = float(getattr(self.cfg, "sync_min_age_s", 900.0) or 0.0)
+        stamp = rec.get("started") or rec.get("created") or 0.0
+        try:
+            age = float(now) - float(stamp)
+        except (TypeError, ValueError):
+            age = 0.0
+        if age < min_age:
+            return False, f"age={int(max(0.0, age))}s<{int(min_age)}s"
+        return True, "ok"
+
+    def _start_workspace_sync(self, lease_id: str) -> None:
+        """按生存门控 spawn 一次 workspace sync（同一租约不重复上传）。"""
+        with self._lock:
+            if lease_id in self._syncing:
+                return
+            self._syncing.add(lease_id)
+        self._spawn(self._sync_workspace_worker, lease_id)
+
+    def _maybe_deferred_workspace_sync(self, rec: dict[str, Any], now: float) -> None:
+        """monitor 每轮调：租约活到 sync_min_age_s 后再补一次同步。"""
+        if not getattr(self.cfg, "sync_workspace", True):
+            return
+        if rec.get("workspace_synced_at"):
+            return
+        lease_id = str(rec.get("id") or "")
+        if not lease_id or lease_id in self._syncing:
+            return
+        ok, _why = self._sync_gate(rec, now)
+        if ok:
+            self._start_workspace_sync(lease_id)
+
     def _sync_workspace_worker(self, lease_id: str) -> None:
         try:
             self.sync_workspace(lease_id)
+        except Exception as exc:  # noqa: BLE001 — 单次同步失败不影响监控
+            logger.warning(
+                "workspace_sync_failed lease_id=%s stage=worker error=%s",
+                lease_id,
+                _redact(f"{type(exc).__name__}: {exc}"),
+            )
         finally:
+            with self._lock:
+                self._syncing.discard(lease_id)
             self._forget(threading.current_thread())
 
     def _bootstrap(self, lease_id: str, account: str) -> None:
@@ -1400,11 +1717,18 @@ class LeaseManager:
                 # 远端 serve 还没启动；释放刚分配的 runtime，避免孤儿。
                 self._abort_bootstrap(lease_id, keepalive, token, endpoint, unassign_runtime=True)
                 return
+            # F3 两阶段（仅阻塞配置）：首阶段 cell 不含等待段，只启动 serve
+            # 并返回，好让下面的 rc/marker 检查与 STARTING->ACTIVE 迁移先
+            # 发生；ACTIVE 之后再用同一 live kernel 发独立 wait cell。第二
+            # 阶段超时在那一步单独给。默认关走原单 cell 路径（include=True、
+            # 原超时），行为不变。
+            blocking = bool(self.cfg.bootstrap_blocking)
             code = build_bootstrap(
                 self._lease_cfg(rec),
                 self.relay_token,
                 lease_id=lease_id,
                 expires_at=rec.get("expires_at"),
+                include_blocking_wait=not blocking,
             )
             stdout, stderr, rc = self.execute_code(
                 proxy_url,
@@ -1447,9 +1771,62 @@ class LeaseManager:
                 )
                 self._abort_bootstrap(lease_id, keepalive, token, endpoint, unassign_runtime=False)
                 return
+            survival_log.record(
+                "colab",
+                account,
+                lease_id,
+                survival_log.EVENT_ACTIVE,
+                {"endpoint": endpoint, "pi_version": updated.get("pi_version")},
+                ts=now,
+            )
             # 新租约就绪：后台同步工作目录（不阻塞，失败不影响租约）。
+            # P0-4：只有年龄已达 sync_min_age_s 的 active 才同步；否则交给
+            # monitor 到点再传（刚建好的租约很可能 300s 就被回收）。
             if self.cfg.sync_workspace:
-                self._spawn(self._sync_workspace_worker, lease_id)
+                age = 0.0
+                try:
+                    age = self.now() - float(updated.get("started") or self.now())
+                except (TypeError, ValueError):
+                    age = 0.0
+                if age >= float(getattr(self.cfg, "sync_min_age_s", 900.0) or 0.0):
+                    self._start_workspace_sync(lease_id)
+            if blocking and (cancel is None or not cancel.is_set()):
+                # 第二阶段：同一 live kernel 上发独立 wait cell 占 kernel 等
+                # serve pid 死亡（心跳/SystemExit(2) 语义在远端后缀里）。到
+                # 这一步租约已 ACTIVE，wait cell 的 rc 只记录不判失败：
+                # SystemExit(2) cell 的 rc 映射在 mcp 库中、本仓看不到，
+                # A/B 须实测记录原始 rc/stdout；pid 真死了由 probe/monitor
+                # 走 degraded/restart/lost，而不是这里把 ACTIVE 拖回失败态。
+                wait_pid = updated.get("pid")
+                try:
+                    _wait_out, _wait_err, wait_rc = self.execute_code(
+                        proxy_url,
+                        proxy_token,
+                        kernel_id,
+                        build_blocking_wait_script(self._lease_cfg(rec), wait_pid),
+                        timeout=max(
+                            int(self.cfg.bootstrap_timeout_s or BOOTSTRAP_TIMEOUT_S),
+                            int(
+                                getattr(self.cfg, "bootstrap_blocking_timeout_s", 0)
+                                or 13 * 3600
+                            ),
+                        ),
+                        access_token=token,
+                        endpoint=endpoint,
+                    )
+                    logger.info(
+                        "blocking_bootstrap_wait_done lease_id=%s pid=%s rc=%s",
+                        lease_id,
+                        wait_pid,
+                        wait_rc,
+                    )
+                except Exception as exc:  # noqa: BLE001 — 已 ACTIVE，不拖回失败态
+                    logger.warning(
+                        "blocking_bootstrap_wait_failed lease_id=%s pid=%s error=%s",
+                        lease_id,
+                        wait_pid,
+                        _redact(f"{type(exc).__name__}: {exc}", token, self.relay_token),
+                    )
         except Exception as exc:  # noqa: BLE001 — 租约失败必须留下可诊断状态
             if keepalive is not None:
                 try:
@@ -1467,6 +1844,14 @@ class LeaseManager:
                 updated=self.now(),
                 endpoint=endpoint or None,
                 error=_redact(f"{type(exc).__name__}: {exc}", token, self.relay_token),
+            )
+            survival_log.record(
+                "colab",
+                account,
+                lease_id,
+                survival_log.EVENT_DEATH,
+                {"cause": "bootstrap_failed", "lost": True},
+                ts=self.now(),
             )
         finally:
             self._forget(threading.current_thread())
@@ -1641,6 +2026,14 @@ class LeaseManager:
                 self._live.pop(lease_id, None)
                 self._cancel.pop(lease_id, None)
                 self._stopping.discard(lease_id)
+            survival_log.record(
+                "colab",
+                (self.store.find_lease(lease_id) or {}).get("account") or "",
+                lease_id,
+                survival_log.EVENT_DEATH,
+                {"cause": reason, "lost": False},
+                ts=self.now(),
+            )
             self._forget(threading.current_thread())
 
     # —— 重启恢复 / 监控 ——
@@ -1707,7 +2100,6 @@ class LeaseManager:
         proxy_url = ""
         proxy_token = ""
         kernel_id = ""
-        fresh_endpoint = False
         old_keepalive = None
         try:
             latest = self.store.find_lease(lease_id)
@@ -1717,15 +2109,19 @@ class LeaseManager:
             if cancel is not None and cancel.is_set():
                 return
             token = self.token_for(rec.get("account") or "")
-            assignment = self.allocate(
+            want_endpoint = str(rec.get("endpoint") or "")
+            # P0-3：恢复 = **只读查活**，绝不 POST 新建 runtime。
+            # 先把 /tun/m/assignments 里属于本账号的现存分配找回来；找不到、
+            # 或 endpoint 与记录不一致（被回收/被替换）→ 直接判 lost。建新的
+            # 会让一次“admin 重启”变成第二个占槽位的 runtime，正是 churn 源头。
+            assignment = self.allocate_existing(
                 token,
                 self.cfg.accelerator,
                 notebook_hash=self._nbh(rec.get("account") or "", rec.get("name")),
+                endpoint=want_endpoint,
             )
             endpoint = assignment.get("endpoint") or ""
-            if not endpoint or (rec.get("endpoint") and endpoint != rec.get("endpoint")):
-                # allocate 新建了另一个 runtime；它不该被留下占槽位。
-                fresh_endpoint = bool(endpoint and rec.get("endpoint"))
+            if not endpoint or (want_endpoint and endpoint != want_endpoint):
                 raise RuntimeError("runtime 已被回收或更换（endpoint 不一致）")
             keepalive = self._start_keepalive(token, endpoint, rec.get("account") or "")
             proxy_url = assignment.get("proxy_url") or ""
@@ -1806,11 +2202,6 @@ class LeaseManager:
                     old_keepalive.set()
                 except Exception:  # noqa: BLE001
                     pass
-            if fresh_endpoint and token and endpoint:
-                try:
-                    self.unassign(token, endpoint)
-                except Exception:  # noqa: BLE001
-                    pass
             self._update_if(
                 lease_id,
                 LEASE_ACTIVE,
@@ -1819,6 +2210,14 @@ class LeaseManager:
                 updated=self.now(),
                 lost_reason=lost_reason or _lost_reason_from(exc),
                 error=_redact(f"恢复失败：{type(exc).__name__}: {exc}", token),
+            )
+            survival_log.record(
+                "colab",
+                rec.get("account") or "",
+                lease_id,
+                survival_log.EVENT_DEATH,
+                {"cause": lost_reason or _lost_reason_from(exc), "lost": True},
+                ts=self.now(),
             )
 
     def request_probe(self) -> None:
@@ -1875,6 +2274,10 @@ class LeaseManager:
                 try:
                     self._probe_active(rec, now)
                 except Exception:  # noqa: BLE001 — 探活失败不能拖垮监控
+                    pass
+                try:
+                    self._maybe_deferred_workspace_sync(rec, now)
+                except Exception:  # noqa: BLE001 — 同步失败不能拖垮监控
                     pass
 
     def maybe_rotate(self, rec: dict[str, Any], now: float) -> bool:
@@ -1945,6 +2348,14 @@ class LeaseManager:
             self._update(
                 new_rec["id"], rotated_from=old_id, rotated_from_endpoint=old_endpoint or None
             )
+            survival_log.record(
+                "colab",
+                account,
+                old_id,
+                survival_log.EVENT_SUCCESSOR,
+                {"successor_id": new_rec["id"]},
+                ts=self.now(),
+            )
             try:
                 self._update(old_id, rotation="done", updated=self.now())
             except Exception:  # noqa: BLE001 — 旧租约已终态，标记失败不影响轮换
@@ -2008,8 +2419,11 @@ class LeaseManager:
         """runtime 活着但 serve 死了：原地重跑 bootstrap（kill_old + start_bridge）。
 
         返回 True 表示重启后探活通过。任何异常/超时都返回 False，调用方继续
-        走失败计数（不会因此丢租约）。阻塞 monitor 线程最多 300 秒；热
-        runtime 上 artifacts/pi 都有缓存，通常 1 分钟内完成。
+        走失败计数（不会因此丢租约）。默认关时阻塞 monitor 线程最多 300 秒
+        （旧封顶不变）；热 runtime 上 artifacts/pi 都有缓存，通常 1 分钟内
+        完成。阻塞配置开时去掉 300s 封顶，与 _bootstrap 的等待超时一致
+        拉长到 max(bootstrap_timeout_s, bootstrap_blocking_timeout_s)
+        （默认 13h），否则重启 cell 里的等待会被客户端 300s 超时截断。
         """
         try:
             code = build_bootstrap(
@@ -2023,7 +2437,17 @@ class LeaseManager:
                 live.get("proxy_token") or "",
                 live.get("kernel_id") or "",
                 code,
-                timeout=min(int(self.cfg.bootstrap_timeout_s or BOOTSTRAP_TIMEOUT_S), 300),
+                timeout=(
+                    max(
+                        int(self.cfg.bootstrap_timeout_s or BOOTSTRAP_TIMEOUT_S),
+                        int(
+                            getattr(self.cfg, "bootstrap_blocking_timeout_s", 0)
+                            or 13 * 3600
+                        ),
+                    )
+                    if self.cfg.bootstrap_blocking
+                    else min(int(self.cfg.bootstrap_timeout_s or BOOTSTRAP_TIMEOUT_S), 300)
+                ),
                 access_token=token,
                 endpoint=live.get("endpoint") or rec.get("endpoint") or "",
             )
@@ -2083,6 +2507,15 @@ class LeaseManager:
                 proxy_url, proxy_token, kernel_id, token, endpoint, cfg=self._lease_cfg(rec)
             )
             if alive:
+                ok_n = int(self._probe_ok.get(lease_id) or 0) + 1
+                self._probe_ok[lease_id] = ok_n
+                if ok_n % 10 == 0:
+                    logger.info(
+                        "lease_probe_ok lease_id=%s account=%s successes=%d",
+                        lease_id,
+                        rec.get("account") or "",
+                        ok_n,
+                    )
                 self._update_if(
                     lease_id,
                     LEASE_ACTIVE,
@@ -2091,6 +2524,9 @@ class LeaseManager:
                     probe_failures=0,
                     degraded=False,
                     error=None,
+                )
+                survival_log.record(
+                    "colab", account, lease_id, survival_log.EVENT_ALIVE, {}, ts=self.now()
                 )
                 return
             failures = int(rec.get("probe_failures") or 0) + 1

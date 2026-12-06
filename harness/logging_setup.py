@@ -68,10 +68,19 @@ JOB_ID_RE = re.compile(r"^[0-9a-f]{12}$")
 _LOG_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}\.jsonl(\.\d+)?$")
 
 #: 键名命中这些模式的字段一律替换成 [redacted]。
+#: ``session_id`` 是任务/会话标识（契约日志字段），非凭据本身，豁免整键脱敏
+#: （值仍会过文本脱敏规则）；裸 ``session`` 键仍按敏感处理。
 _SENSITIVE_KEY = re.compile(
     r"(?i)(pass(word|wd)?|token|secret|authorization|cookie|session|"
     r"api[_-]?key|credential|private[_-]?key)"
 )
+
+
+def _is_sensitive_key(name: Any) -> bool:
+    key = str(name)
+    if key == "session_id":
+        return False
+    return bool(_SENSITIVE_KEY.search(key))
 
 #: 即使值只是一个普通字符串，也把常见秘密形态打码。
 _TEXT_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -187,7 +196,7 @@ def redact_data(value: Any, *, _depth: int = 0) -> Any:
         out: dict[str, Any] = {}
         for key, item in value.items():
             name = str(key)
-            if _SENSITIVE_KEY.search(name):
+            if _is_sensitive_key(name):
                 out[name] = "[redacted]"
             else:
                 out[name] = redact_data(item, _depth=_depth + 1)
@@ -226,13 +235,13 @@ class JsonFormatter(logging.Formatter):
         }
         # 先放上下文，再放显式 extra：extra 优先。
         for key, value in (_context.get() or {}).items():
-            doc[key] = "[redacted]" if _SENSITIVE_KEY.search(str(key)) else redact_data(value)
+            doc[key] = "[redacted]" if _is_sensitive_key(key) else redact_data(value)
         for key, value in record.__dict__.items():
             if key in _RESERVED or key in ("event", "component"):
                 continue
             if key.startswith("_"):
                 continue
-            doc[key] = "[redacted]" if _SENSITIVE_KEY.search(str(key)) else redact_data(value)
+            doc[key] = "[redacted]" if _is_sensitive_key(key) else redact_data(value)
         if record.exc_info:
             doc["exc"] = redact_text(self.formatException(record.exc_info), limit=MAX_EXC_CHARS)
         return json.dumps(doc, ensure_ascii=False, default=str)
@@ -264,7 +273,7 @@ class PlainFormatter(logging.Formatter):
         for key, value in context.items():
             rendered = (
                 '"[redacted]"'
-                if _SENSITIVE_KEY.search(str(key))
+                if _is_sensitive_key(key)
                 else json.dumps(redact_data(value), ensure_ascii=False, default=str)
             )
             extras.append(f"{key}={rendered}")
@@ -589,7 +598,7 @@ def write_job_log(
     for key, value in (header or {}).items():
         if value is None:
             continue
-        rendered = "[redacted]" if _SENSITIVE_KEY.search(str(key)) else redact_text(value)
+        rendered = "[redacted]" if _is_sensitive_key(key) else redact_text(value)
         lines.append(f"{key}: {rendered}")
     if error:
         lines.append(f"error: {redact_text(error)}")

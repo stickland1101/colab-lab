@@ -48,6 +48,8 @@ sys.path.insert(0, str(HARNESS_DIR))
 
 from datetime import UTC
 
+import admin_pools as pools  # noqa: E402
+import claim  # noqa: E402
 import config  # noqa: E402
 import cred  # noqa: E402
 import executor_lease as lease  # noqa: E402
@@ -96,6 +98,10 @@ MAX_ARTIFACT_BYTES = 2 * 1024 * 1024
 BRIDGE_DL_MAX_BYTES = 64 * 1024 * 1024
 BRIDGE_DL_WINDOW_S = 60.0
 BRIDGE_DL_MAX_HITS = 10
+#: 执行端凭 nonce 领取 relay 配置（POST /v1/executor/claim）：
+#: 公开端点，失败统一 403，不区分原因；同一 IP 失败次数封顶。
+CLAIM_MAX_FAILS = 10
+CLAIM_FAIL_WINDOW_S = 600.0
 DEFAULT_LEASE_TTL_S = 11 * 3600
 DEFAULT_UPLOAD_BUDGET_BYTES = 32 * 1024 * 1024
 DEFAULT_UPLOAD_TTL_DAYS = 30
@@ -212,6 +218,7 @@ class App:
         probe: Callable[[str], dict] | None = None,
         cpu_run: Callable[..., dict] | None = None,
         uploads: upload_store.UploadStore | None = None,
+        claim_store: claim.NonceStore | None = None,
         min_interval_s: float = sch.DEFAULT_MIN_INTERVAL_S,
         job_timeout: int = 900,
         accelerator: str = "T4",
@@ -229,6 +236,7 @@ class App:
         lease_ttl_s: float | None = DEFAULT_LEASE_TTL_S,
         lease_relay_url: str = lease.DEFAULT_RELAY_URL,
         lease_session_mem_mb: int = 0,
+        lease_suspend_ttl: str = "2h",
         lease_state_file: str | None = None,
         bridge_bin: str | None = None,
         bridge_url: str = "",
@@ -239,6 +247,9 @@ class App:
         rotation_controller: Any | None = None,
         ensure_leases: list[str] | None = None,
         ensure_interval_s: float = 300.0,
+        pools_paths: Any | None = None,
+        pool_probe: Any | None = None,
+        provider_status_dir: str = "",
         log_dir: str | Path | None = None,
         job_log_dir: str | Path | None = None,
         drive_rclone_bin: str | None = None,
@@ -274,6 +285,8 @@ class App:
         self.cpu_work_root = Path(cpu_work_root) if cpu_work_root else config_root / "work"
         self.keep_workdir = bool(keep_workdir)
         self.uploads = uploads or upload_store.UploadStore(config_root / "uploads")
+        #: 一次性 nonce 存储：只留 sha256/backend/过期/已用；默认落状态目录。
+        self.claim_store = claim_store or claim.NonceStore()
         # 日志根目录用于 /api/logs 读取；任务日志必须显式开启，避免测试/库调用
         # 往真实 home 目录写文件。
         self.log_dir = Path(log_dir).expanduser() if log_dir else logging_setup.default_log_dir()
@@ -339,11 +352,14 @@ class App:
             display_accelerator="CPU" if lease_accelerator == "" else lease_accelerator,
             relay_url=lease_relay_url,
             session_mem_mb=lease_session_mem_mb,
+            suspend_ttl=lease_suspend_ttl,
             bridge_path=self.bridge_bin,
             bridge_url=self.bridge_url,
             bridge_sha256=self.bridge_sha256,
             ttl_s=lease_ttl_s,
             state_file=str(Path(lease_state_file).expanduser()) if lease_state_file else "",
+            bootstrap_blocking=str(os.environ.get("BRIDGE_BOOTSTRAP_BLOCKING", "0")).lower()
+            in ("1", "true", "yes", "on"),
         )
         if lease_manager is not None:
             self.leases = lease_manager
@@ -375,6 +391,7 @@ class App:
         self._oauth_states_load()
         self._login_fails: dict[str, list[float]] = {}
         self._dl_hits: dict[str, list[float]] = {}
+        self._claim_fails: dict[str, list[float]] = {}
         self._bridge_cache: tuple[str, int, int, bytes] | None = None
         self._bridge_cache_lock = threading.Lock()
         self._stop = threading.Event()
@@ -382,6 +399,13 @@ class App:
         # 不会因为升级后台就自动烧 Colab 配额。
         self.ensure_leases = [s.strip() for s in (ensure_leases or []) if s.strip()]
         self.ensure_interval_s = max(5.0, float(ensure_interval_s))
+        # 租约池区（kaggle/modelscope/survival）：路径全部可注入，测试用临时目录。
+        self.pools_paths = pools_paths or pools.default_paths(
+            survival_state_file=self.lease_config.state_file
+        )
+        if provider_status_dir:
+            self.pools_paths.provider_status_dir = provider_status_dir
+        self._pool_probe = pool_probe or pools.default_probe
         self._ensure_thread: threading.Thread | None = None
         self._worker: threading.Thread | None = None
         self._cpu_threads: list[threading.Thread] = []
@@ -553,6 +577,79 @@ class App:
             self._bridge_cache = (*key, data)
         return path.name, data
 
+    # —— 执行端凭 nonce 领取 relay 配置（公开、单次、按 IP 限失败） ——
+
+    def claim_rate_limited(self, ip: str) -> bool:
+        """只读检查：该 IP 在窗口内的失败次数是否已达上限。不占用名额。"""
+        now = time.time()
+        with self._lock:
+            stamps = [t for t in self._claim_fails.get(ip, []) if t > now - CLAIM_FAIL_WINDOW_S]
+            if stamps:
+                self._claim_fails[ip] = stamps
+            else:
+                self._claim_fails.pop(ip, None)
+            return len(stamps) >= CLAIM_MAX_FAILS
+
+    def note_claim_failure(self, ip: str) -> None:
+        now = time.time()
+        with self._lock:
+            stamps = [t for t in self._claim_fails.get(ip, []) if t > now - CLAIM_FAIL_WINDOW_S]
+            stamps.append(now)
+            self._claim_fails[ip] = stamps
+            if len(self._claim_fails) > 4096:
+                self._claim_fails = {
+                    k: v
+                    for k, v in self._claim_fails.items()
+                    if v and v[-1] > now - CLAIM_FAIL_WINDOW_S
+                }
+
+    def _fresh_relay_token(self) -> str:
+        """创建/领取前重读 relay token 文件，避免运行期轮换后用旧 token 撞 401。"""
+        if self.relay_token_file:
+            try:
+                fresh = Path(self.relay_token_file).read_text().strip()
+            except OSError:
+                fresh = ""
+            if fresh and len(fresh) >= 24:
+                self.relay_token = fresh
+                self.leases.relay_token = fresh
+        return self.relay_token
+
+    def backend_tunnel(self, backend: str) -> str:
+        """按 backend 解析隧道地址：先看 harness 下的执行端/后端配置，再回退默认。"""
+        if isinstance(backend, str) and claim.BACKEND_RE.fullmatch(backend):
+            for p in (
+                HARNESS_DIR / "relay-backends" / f"{backend}.json",
+                HARNESS_DIR / f"executor-{backend}.json",
+            ):
+                try:
+                    doc = json.loads(p.read_text())
+                except (OSError, ValueError):
+                    continue
+                tunnel = doc.get("tunnel") if isinstance(doc, dict) else None
+                if isinstance(tunnel, str) and tunnel:
+                    return tunnel
+        return self.lease_config.relay_url
+
+    def executor_claim_payload(self, backend: str, now: float | None = None) -> dict[str, Any]:
+        """成功领取后返回给执行端的配置。relay_token 只在此响应体里出现。"""
+        now = time.time() if now is None else float(now)
+        ttl = self.lease_config.ttl_s
+        try:
+            ttl = float(ttl) if ttl is not None else float(DEFAULT_LEASE_TTL_S)
+        except (TypeError, ValueError):
+            ttl = float(DEFAULT_LEASE_TTL_S)
+        if not math.isfinite(ttl) or ttl <= 0:
+            ttl = float(DEFAULT_LEASE_TTL_S)
+        return {
+            "relay_token": self._fresh_relay_token(),
+            "tunnel": self.backend_tunnel(backend),
+            "backend": backend,
+            "lease_expires_at": int(now + ttl),
+            "bridge_url": self.bridge_url,
+            "bridge_sha256": self._refresh_bridge_sha(),
+        }
+
     # —— 账号 ——
 
     def _holding_slugs(self) -> set[str]:
@@ -704,6 +801,77 @@ class App:
                     self.relay_token = fresh
                     self.leases.relay_token = fresh
             return self.leases.ensure(account, ttl_s=ttl_s, async_=True)
+
+    # —— 租约池区（kaggle / modelscope / survival）——
+
+    def pool_snapshot(self, provider: str) -> dict[str, Any]:
+        """survival 池走内存 LeaseManager；其余池读状态文件。哨兵标记双格式兼容。
+
+        discovery provider（任意名）经 provider-status 文档构建快照；
+        colab 是 survival 池的控制器规范名，无状态文档时回落 survival 快照。
+        """
+        now = time.time()
+        if provider == "colab":
+            try:
+                return pools.snapshot_pool(provider, self.pools_paths, now=now)
+            except pools.PoolError:
+                snap = self.pool_snapshot("survival")
+                snap = dict(snap)
+                snap["provider"] = "colab"
+                return snap
+        if provider == "survival":
+            marker = pools.load_marker(self.pools_paths.sentinel_marker_file)
+            cards = [
+                pools.build_card(
+                    "survival", rec, marker, {"day": "", "accounts": {}}, self.pools_paths, now
+                )
+                for rec in self.leases.list()
+            ]
+            return {
+                "provider": "survival",
+                "generated_at": int(now),
+                "leases": cards,
+                "accounts": [],
+                "sentinel_enabled": sorted(marker.get("leases", {})),
+                "survival_log": pools.survival_log_tail(self.pools_paths.survival_log_file, 12),
+            }
+        return pools.snapshot_pool(provider, self.pools_paths, now=now)
+
+    def pools_aggregate(self) -> dict[str, Any]:
+        """聚合全部 provider 状态（discovery 驱动）+ legacy 三池兼容映射。"""
+        legacy = {p: self.pool_snapshot(p) for p in pools.PROVIDERS}
+        return pools.aggregate_pool_snapshots(self.pools_paths, legacy, now=time.time())
+
+    def pool_stop(self, provider: str, lease_id: str) -> dict[str, Any]:
+        if provider == "colab":
+            provider = "survival"
+        if provider == "survival":
+            return self.leases.stop(lease_id, force_unassign=False, reason="manual", async_=True)
+        return pools.stop_pool_lease(provider, lease_id, self.pools_paths, time.time())
+
+    def pool_takeover(self, provider: str, lease_id: str) -> dict[str, Any]:
+        if provider == "colab":
+            provider = "survival"
+        if provider == "survival":
+            return self.leases.mark_draining(lease_id)
+        return pools.takeover_pool_lease(provider, lease_id, self.pools_paths, time.time())
+
+    def pool_sentinel(self, provider: str, lease_id: str, enabled: bool) -> dict[str, Any]:
+        now = time.time()
+        if provider == "colab":
+            provider = "survival"
+        if provider == "survival":
+            self.store.update_lease(
+                lease_id, sentinel=bool(enabled), sentinel_since=int(now) if enabled else 0
+            )
+        out = pools.set_pool_sentinel(
+            provider, lease_id, enabled, self.pools_paths, now
+        )
+        return out
+
+    def pool_import(self, provider: str, entries: list[Any]) -> list[dict[str, Any]]:
+        # 探针先行；结果里只有 slug/token_file，凭据永不回显。
+        return pools.import_accounts(provider, entries, self.pools_paths, probe=self._pool_probe)
 
     def _ensure_loop(self) -> None:
         """opt-in：定期确保配置的账号有 active/starting lease。
@@ -3311,6 +3479,9 @@ ROUTES: list[tuple[str, str, str, bool]] = [
     ("GET", "/index\\.html", "_route_index", False),
     ("GET", "/api/session", "_route_session", False),
     ("POST", "/api/login", "_route_login", False),
+    # 执行端凭一次性 nonce 领取 relay 配置：公开面（执行端无登录态），
+    # 但 nonce 门控 + 单次 + 按 IP 限失败，token 只回给持有 nonce 的调用方。
+    ("POST", "/v1/executor/claim", "_route_executor_claim", False),
     ("GET", "/api/overview", "_route_overview", True),
     ("GET", "/api/logs", "_route_logs", True),
     ("GET", "/api/logs/download", "_route_logs_download", True),
@@ -3355,6 +3526,15 @@ ROUTES: list[tuple[str, str, str, bool]] = [
     ("POST", "/api/onedrive/accounts/delete", "_route_onedrive_account_delete", True),
     ("POST", "/api/backup/target", "_route_backup_target", True),
     ("POST", "/api/backup/run-once", "_route_backup_run_once", True),
+    ("GET", "/api/pools", "_route_pools_aggregate", True),
+    ("GET", "/api/pools/kaggle", "_route_pool_kaggle", True),
+    ("GET", "/api/pools/modelscope", "_route_pool_modelscope", True),
+    ("GET", "/api/pools/survival", "_route_pool_survival", True),
+    ("GET", "/api/pools/([a-z0-9_-]+)", "_route_pool_generic", True),
+    ("POST", "/api/pools/([a-z0-9_-]+)/([0-9A-Za-z_.-]{1,128})/stop", "_route_pool_stop", True),
+    ("POST", "/api/pools/([a-z0-9_-]+)/([0-9A-Za-z_.-]{1,128})/takeover", "_route_pool_takeover", True),
+    ("POST", "/api/pools/([a-z0-9_-]+)/([0-9A-Za-z_.-]{1,128})/sentinel", "_route_pool_sentinel", True),
+    ("POST", "/api/accounts/import", "_route_accounts_import", True),
 ]
 
 
@@ -3826,6 +4006,50 @@ class Handler(BaseHTTPRequestHandler):
     ) -> None:
         return self._login()
 
+    def _route_executor_claim(
+        self, query: dict[str, list[str]], m: re.Match[str], session: str | None
+    ) -> None:
+        """公开领取端点：校验并作废 nonce，成功才回 relay 配置。
+
+        失败统一 403、不区分“过期/复用/backend 不符/不存在”，避免给爆破者
+        任何区分信号。审计只记 backend/结果/来源，**绝不记 nonce 明文或 token**。
+        """
+        ip = self.client_ip()
+        try:
+            body = self._body()
+        except ValueError:
+            self.app.note_claim_failure(ip)
+            self.app.audit("executor_claim", backend="<invalid>", result="denied", ip=ip)
+            return self._json_error(403, "claim_denied", "nonce 不可用")
+        nonce = body.get("nonce")
+        backend = body.get("backend")
+        safe_backend = (
+            backend
+            if isinstance(backend, str) and claim.BACKEND_RE.fullmatch(backend)
+            else "<invalid>"
+        )
+        if self.app.claim_rate_limited(ip):
+            self.app.audit("executor_claim", backend=safe_backend, result="rate_limited", ip=ip)
+            return self._json_error(
+                429,
+                "rate_limited",
+                "尝试过于频繁，请稍后再试",
+                {"Retry-After": str(int(CLAIM_FAIL_WINDOW_S))},
+            )
+        # 先确认控制面确有 relay token：配置缺失不该烧掉 nonce，也不算暴力尝试。
+        if not self.app._fresh_relay_token():
+            self.app.audit("executor_claim", backend=safe_backend, result="not_configured", ip=ip)
+            return self._json_error(503, "not_configured", "服务暂不可用")
+        ok = False
+        if isinstance(nonce, str) and isinstance(backend, str):
+            ok = self.app.claim_store.consume(nonce, backend)
+        if not ok:
+            self.app.note_claim_failure(ip)
+            self.app.audit("executor_claim", backend=safe_backend, result="denied", ip=ip)
+            return self._json_error(403, "claim_denied", "nonce 不可用")
+        self.app.audit("executor_claim", backend=backend, result="ok", ip=ip)
+        return self._json(200, self.app.executor_claim_payload(backend))
+
     def _route_overview(
         self, query: dict[str, list[str]], m: re.Match[str], session: str | None
     ) -> None:
@@ -3926,6 +4150,89 @@ class Handler(BaseHTTPRequestHandler):
         rec = self.app.leases.stop(m.group(1), force_unassign=force, reason="manual", async_=True)
         self.app.audit("lease_stop", lease=m.group(1), force_unassign=force, ip=self.client_ip())
         return self._json(202, rec)
+
+    def _route_pools_aggregate(self, query, m, session):
+        return self._json(200, self.app.pools_aggregate())
+
+    def _pool_route(self, provider: str):
+        try:
+            snap = self.app.pool_snapshot(provider)
+        except pools.PoolError as exc:
+            return self._json_error(exc.status, exc.error_code, str(exc))
+        except (KeyError, ValueError):
+            return self._json_error(404, "unknown_pool", f"没有这个池：{provider}")
+        return self._json(200, snap)
+
+    def _route_pool_generic(self, query, m, session):
+        return self._pool_route(m.group(1))
+
+    def _route_pool_kaggle(self, query, m, session):
+        return self._pool_route("kaggle")
+
+    def _route_pool_modelscope(self, query, m, session):
+        return self._pool_route("modelscope")
+
+    def _route_pool_survival(self, query, m, session):
+        return self._pool_route("survival")
+
+    def _route_pool_stop(self, query, m, session):
+        provider, lease_id = m.group(1), m.group(2)
+        try:
+            rec = self.app.pool_stop(provider, lease_id)
+        except pools.PoolError as exc:
+            return self._json_error(exc.status, exc.error_code, str(exc))
+        self.app.audit("pool_stop", provider=provider, lease=lease_id, ip=self.client_ip())
+        return self._json(200, {"lease": rec})
+
+    def _route_pool_takeover(self, query, m, session):
+        provider, lease_id = m.group(1), m.group(2)
+        try:
+            rec = self.app.pool_takeover(provider, lease_id)
+        except pools.PoolError as exc:
+            return self._json_error(exc.status, exc.error_code, str(exc))
+        self.app.audit("pool_takeover", provider=provider, lease=lease_id, ip=self.client_ip())
+        return self._json(200, {"lease": rec})
+
+    def _route_pool_sentinel(self, query, m, session):
+        provider, lease_id = m.group(1), m.group(2)
+        body = self._body()
+        enabled = bool(body.get("enabled"))
+        try:
+            out = self.app.pool_sentinel(provider, lease_id, enabled)
+        except pools.PoolError as exc:
+            return self._json_error(exc.status, exc.error_code, str(exc))
+        self.app.audit(
+            "pool_sentinel", provider=provider, lease=lease_id, enabled=enabled, ip=self.client_ip()
+        )
+        return self._json(200, out)
+
+    def _route_accounts_import(self, query, m, session):
+        body = self._body()
+        provider = str(body.get("provider") or "").strip()
+        if provider not in pools.POOL_PROVIDERS:
+            raise ApiError("provider 只能是 kaggle 或 modelscope", "bad_provider")
+        entries = body.get("accounts")
+        if body.get("account") is not None:
+            entries = [body["account"]]
+        if not isinstance(entries, list) or not entries:
+            raise ApiError("需要 account（单条）或 accounts（批量）", "bad_import")
+        if len(entries) > 50:
+            raise ApiError("单次最多导入 50 条", "bad_import")
+        try:
+            results = self.app.pool_import(provider, entries)
+        except pools.PoolError as exc:
+            return self._json_error(exc.status, exc.error_code, str(exc))
+        ok = sum(1 for r in results if r.get("ok"))
+        # 审计只记数量与 slug，凭据永不进审计。
+        self.app.audit(
+            "account_import",
+            provider=provider,
+            total=len(results),
+            ok=ok,
+            slugs=[r.get("slug") for r in results],
+            ip=self.client_ip(),
+        )
+        return self._json(200 if ok else 422, {"provider": provider, "results": results})
 
     def _route_logout(
         self, query: dict[str, list[str]], m: re.Match[str], session: str | None
@@ -4496,6 +4803,12 @@ def main(argv: list[str] | None = None) -> int:
         "env COLAB_LEASE_SESSION_MEM_MB，默认 300）",
     )
     ap.add_argument(
+        "--lease-suspend-ttl",
+        default=config.lease_suspend_ttl(),
+        help="执行端断线会话冻结保活时长（Go duration，如 2h；"
+        "env COLAB_LEASE_SUSPEND_TTL，默认 2h）",
+    )
+    ap.add_argument(
         "--lease-state-file",
         default=str(Path.home() / ".config" / "bridge" / "colab-lease.json"),
         help="发布给 bridge 调度器的公开租约文件（不含 token；空 = 不发布）",
@@ -4748,6 +5061,7 @@ def main(argv: list[str] | None = None) -> int:
         lease_relay_url=args.lease_relay_url,
         lease_ttl_s=(args.lease_ttl if args.lease_ttl and args.lease_ttl > 0 else None),
         lease_session_mem_mb=args.lease_session_mem_mb,
+        lease_suspend_ttl=args.lease_suspend_ttl,
         lease_state_file=args.lease_state_file,
         bridge_bin=args.bridge_bin,
         bridge_url=bridge_url,

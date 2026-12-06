@@ -262,6 +262,23 @@
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation: none !important; transition: none !important; }
   }
+  /* 租约池区：移动优先卡片网格 */
+  .pool-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+  .pool-col h3 { margin: 2px 0 8px; font-size: 14px; color: var(--dim); display: flex; gap: 8px; align-items: center; flex-wrap: wrap; overflow-wrap: anywhere; }
+  .pool-card { border: 1px solid var(--line); border-radius: var(--radius); padding: 12px; background: var(--panel-2); overflow-wrap: anywhere; }
+  .pool-card .pc-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .pool-card .pc-id { font-family: var(--mono); font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+  .budgetbar { height: 6px; border-radius: 99px; background: var(--line); overflow: hidden; margin: 8px 0 4px; }
+  .budgetbar > i { display: block; height: 100%; background: var(--ok); }
+  .budgetbar.warn > i { background: var(--warn); }
+  .budgetbar.bad > i { background: var(--bad); }
+  .pc-kv { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; font-size: 12px; color: var(--dim); }
+  .pc-kv b { color: var(--fg); font-weight: 500; overflow-wrap: anywhere; }
+  .pc-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
+  .pc-actions button.act { flex: 1; padding: 6px 4px; font-size: 12px; }
+  .slog { width: 100%; border-collapse: collapse; font-size: 11px; margin-top: 8px; }
+  .slog td, .slog th { border-top: 1px solid var(--line); padding: 4px 6px; text-align: left; color: var(--dim); }
+  #poolImport textarea { width: 100%; min-height: 64px; font-family: var(--mono); font-size: 12px; }
 </style>
 </head>
 <body>
@@ -285,6 +302,7 @@
 
 <nav aria-label="主导航">
   <button data-tab="accounts" class="on">账号</button>
+  <button data-tab="pools">租约池</button>
   <button data-tab="drive">Drive</button>
   <button data-tab="onedrive">OneDrive</button>
   <button data-tab="schedule">调度</button>
@@ -481,7 +499,7 @@
       <h2>提交任务</h2>
       <div class="row">
         <select id="jobDevice">
-          <option value="gpu">GPU · Colab</option>
+          <option value="gpu">GPU 账号</option>
           <option value="cpu">CPU · 本机</option>
         </select>
         <select id="sourceKind">
@@ -503,7 +521,7 @@
       <div class="hint err" id="jobErr" style="margin-top:6px"></div>
       <div class="hint" id="uploadHint" style="display:none; margin-top:8px"></div>
       <div class="hint" style="margin-top:8px">
-        GPU 单 worker 串行、每次只占一个账号一个 runtime；CPU 在本机受限子进程里跑，不碰 Colab 账号。
+        GPU 单 worker 串行、每次只占一个账号一个 runtime；CPU 在本机受限子进程里跑，不碰 GPU 账号。
         <code>--out</code> 由服务端决定；上传代码默认保留 30 天。
       </div>
       <div class="hint" id="cpuSummary" style="margin-top:6px">CPU 池：—</div>
@@ -593,6 +611,38 @@
       </div>
     </div>
   </section>
+  <!-- 租约池 -->
+  <section id="tab-pools">
+    <div class="card">
+      <div class="card-head">
+        <h2>租约池</h2>
+        <div class="row"><button class="act" id="poolsRefresh">刷新</button></div>
+      </div>
+      <div class="hint" id="poolsSummary">加载中…</div>
+      <div class="pool-grid" id="poolGrid"></div>
+    </div>
+    <div class="card">
+      <div class="card-head">
+        <h2>常驻 Provider</h2>
+        <span class="hint" id="residentSummary"></span>
+      </div>
+      <div class="pool-grid" id="residentGrid"></div>
+    </div>
+    <div class="card">
+      <h2>导入账号（探针先行）</h2>
+      <div class="hint">凭据只经探针验证后写入 0600 文件，响应与页面永不回显。批量：每行一个 JSON。</div>
+      <div class="row" style="margin-top:8px; flex-wrap: wrap">
+        <select id="poolImportProvider"></select>
+        <input id="poolImportSlug" placeholder="slug" size="14">
+        <input id="poolImportUser" placeholder="username / site" size="22">
+        <input id="poolImportToken" type="password" placeholder="token / API 密钥" size="28" autocomplete="off">
+        <button class="act primary" id="poolImportBtn">导入单条</button>
+      </div>
+      <textarea id="poolImportBatch" placeholder='批量：每行一个 JSON，如 {"slug":"a1","token":"..."}'></textarea>
+      <div class="row" style="margin-top:8px"><button class="act" id="poolImportBatchBtn">批量导入</button></div>
+      <div class="hint" id="poolImportResult" style="margin-top:8px"></div>
+    </div>
+  </section>
 </main>
 
 <div id="toast" aria-live="polite" aria-atomic="true"></div>
@@ -626,7 +676,14 @@ async function api(path, opts = {}) {
     showLogin();
     throw new Error(data.error || '未登录');
   }
-  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  if (!res.ok) {
+    // F2：保留 status + 响应体。422（导入逐条失败）没有顶层 error 字段，
+    // 逐条原因在 results[].error 里，调用方要用得上，不能只剩 'HTTP 422'。
+    const err = new Error(data.error || ('HTTP ' + res.status));
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
   return data;
 }
 
@@ -952,11 +1009,136 @@ async function refreshUploads() {
   } catch (e) { /* 上传关闭或暂时失败时不影响主界面 */ }
 }
 
+
+// —— 租约池区（discovery 驱动：按聚合接口在场 provider 生成）——
+function fmtNum(v) { if (v == null) return null; const n = Number(v);
+  if (!Number.isFinite(n)) return null; return String(Math.round(n * 10) / 10); }
+function fmtDur(s) { if (s == null) return '—'; s = Math.round(s);
+  if (s < 60) return s + 's'; if (s < 3600) return Math.round(s / 60) + 'm'; return Math.round(s / 3600) + 'h'; }
+function poolCardHtml(c) {
+  const b = c.budget || { used: 0, limit: 0 };
+  const pct = b.limit > 0 ? Math.min(100, Math.round(b.used / b.limit * 100)) : null;
+  const bcls = pct == null ? '' : pct >= 90 ? 'bad' : pct >= 70 ? 'warn' : '';
+  const ctl = c.controls || {};
+  const bal = c.balance || null;
+  const sess = c.sessions || {};
+  const kv = [];
+  if ((sess.max || 0) > 0 || (sess.active || 0) > 0) kv.push(['会话', `${sess.active || 0}/${sess.max || 0}`]);
+  if (c.load != null || c.mem_pct != null) kv.push(['负载', `load ${fmtNum(c.load) ?? '—'} · 内存 ${c.mem_pct != null ? fmtNum(c.mem_pct) + '%' : '—'}`]);
+  const where = [c.region, c.size, c.instance_id].filter(Boolean).map(x => esc(x)).join(' · ');
+  if (where) kv.push(['位置', where]);
+  if (c.health_ok != null) kv.push(['健康', c.health_ok ? '正常' : '异常']);
+  if (c.role || c.remaining_s != null) kv.push(['租约', `${esc(c.role || '')} · 余 ${fmtDur(c.remaining_s)}`]);
+  if (c.probe_failures || c.lost_reason || c.last_error) kv.push(['失败', `${c.probe_failures || 0}${c.lost_reason ? ' · ' + esc(c.lost_reason) : ''}${c.last_error ? ' · ' + esc(c.last_error) : ''}`]);
+  let trio;
+  if (c.kind === 'resident') {
+    const rd = c.readiness || {};
+    const mark = (v) => v === true ? '✓' : v === false ? '✗' : '—';
+    trio = `<span>就绪三件套</span><b>健康200 ${mark(rd.health_200)} · 真会话 ${mark(rd.real_session)} · 迁移门 ${mark(rd.migration_gate)}</b>`;
+  } else {
+    const reg = c.register || {};
+    trio = `<span>REGISTER</span><b>推 ${fmtDur(reg.since_push ? (Date.now()/1000 - reg.since_push) : null)} 前 · 截止 ${fmtDur(reg.deadline ? (reg.deadline - Date.now()/1000) : null)} · 限 ${fmtDur(reg.timeout_s)}</b>`;
+  }
+  const budgetParts = [];
+  if (b.limit > 0) budgetParts.push(`今日预算 ${b.used}/${b.limit}`);
+  if (bal) {
+    const amt = fmtNum(bal.amount);
+    budgetParts.push(`余额 ${amt ?? '—'}${bal.currency ? ' ' + esc(bal.currency) : ''}${bal.runway_h != null ? ' · 可运行 ' + (fmtNum(bal.runway_h) ?? '—') + 'h' : ''}`);
+  }
+  budgetParts.push(`排队 ${fmtDur(c.queue_latency_s)}`);
+  let actions = '';
+  if (ctl.takeover) actions += '<button class="act" data-act="takeover">接班</button>';
+  if (ctl.sentinel) actions += `<button class="act" data-act="sentinel">${c.sentinel ? '关哨兵' : '开哨兵'}</button>`;
+  if (ctl.stop) actions += '<button class="act ghost" data-act="stop">停租约</button>';
+  return `<div class="pool-card" data-pool="${esc(c.provider)}" data-lease="${esc(c.id)}">
+    <div class="pc-head">
+      <b>${esc(c.account || c.backend || c.name)}</b>
+      ${pill(c.status_text || c.state, c.status === 'active' || c.state === 'active' ? 'ok' : (c.status === 'lost' || c.status === 'failed' || c.state === 'lost' || c.state === 'failed') ? 'bad' : 'warn')}
+      ${c.sentinel ? pill('哨兵', 'info') : ''}
+      ${c.degraded ? pill('降级', 'bad') : ''}
+      <span class="pc-id">${esc(c.id || '')}</span>
+    </div>
+    ${pct != null ? `<div class="budgetbar ${bcls}"><i style="width:${pct}%"></i></div>` : ''}
+    <div class="hint">${budgetParts.join(' · ')}</div>
+    <div class="pc-kv">
+      ${trio}
+      ${kv.map(([k, v]) => `<span>${esc(k)}</span><b>${v}</b>`).join('')}
+    </div>
+    ${actions ? `<div class="pc-actions">${actions}</div>` : ''}
+  </div>`;
+}
+function renderPools(agg) {
+  state.poolsAgg = agg || {};
+  const providers = (agg && agg.providers) || [];
+  const leased = providers.filter(p => p.kind !== 'resident');
+  const resident = providers.filter(p => p.kind === 'resident');
+  const colHtml = (p) => {
+    const cards = p.leases || [];
+    let html = `<div class="pool-col"><h3>${esc(p.provider)} <span class="hint">${esc(p.kind || '')}</span>${p.stale ? pill('状态过期', 'bad') : ''}<span class="hint">${cards.length} 条</span></h3>`;
+    html += cards.length ? cards.map(poolCardHtml).join('') : '<div class="hint">暂无在场后端</div>';
+    const evs = p.events || [];
+    if (evs.length) {
+      html += '<table class="slog"><tr><th>时</th><th>后端</th><th>事件</th></tr>' + evs.slice(-8).map(e =>
+        `<tr><td>${e.ts ? new Date(e.ts * 1000).toLocaleTimeString() : '—'}</td><td>${esc(e.backend || '—')}</td><td>${esc(e.event)}${e.detail ? ' · ' + esc(e.detail) : ''}</td></tr>`).join('') + '</table>';
+    }
+    return html + '</div>';
+  };
+  $('#poolGrid').innerHTML = leased.length ? leased.map(colHtml).join('')
+    : '<div class="hint">暂无已接入的租约池 provider</div>';
+  const rgrid = $('#residentGrid');
+  if (rgrid) rgrid.innerHTML = resident.length ? resident.map(colHtml).join('')
+    : '<div class="hint">暂无已接入的常驻 provider</div>';
+  const sel = $('#poolImportProvider');
+  if (sel && agg && agg.importable_providers && agg.importable_providers.length) {
+    const keep = sel.value;
+    sel.innerHTML = agg.importable_providers.map(x => `<option value="${esc(x)}">${esc(x)}</option>`).join('');
+    if ([...sel.options].some(o => o.value === keep)) sel.value = keep;
+  }
+  $('#poolsSummary').textContent = '更新于 ' + new Date().toLocaleTimeString() +
+    (providers.length ? ` · ${providers.length} 个 provider 在场` : ' · 暂无 provider');
+  const rsum = $('#residentSummary');
+  if (rsum) rsum.textContent = resident.length ? `${resident.length} 个常驻 provider` : '';
+}
+
+
+async function refreshPools() {
+  renderPools(await api('/api/pools'));
+}
+async function poolAction(provider, lease, act) {
+  const labels = { stop: '停租约', takeover: '接班让位', sentinel: '切换哨兵' };
+  if (!confirm(`${labels[act]}？\n池 ${provider} / 租约 ${lease}`)) return;
+  let body = {};
+  if (act === 'sentinel') {
+    const agg = state.poolsAgg || {};
+    const prov = (agg.providers || []).find(p => p.provider === provider);
+    const card = prov ? (prov.leases || []).find(l => l.id === lease) : null;
+    const cur = card ? card.sentinel
+      : (await api('/api/pools/' + provider)).leases.find(l => l.id === lease)?.sentinel;
+    body = { enabled: !cur };
+  }
+  try {
+    await api(`/api/pools/${provider}/${encodeURIComponent(lease)}/${act}`, { method: 'POST', body });
+    toast('已提交：' + labels[act]);
+    await refreshPools();
+  } catch (e) { toast(e.message, true); }
+}
+for (const gridSel of ['#poolGrid', '#residentGrid']) {
+  const gridEl = $(gridSel);
+  if (gridEl) gridEl.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-act]');
+    if (!btn) return;
+    const card = btn.closest('.pool-card');
+    poolAction(card.dataset.pool, card.dataset.lease, btn.dataset.act);
+  });
+}
+$('#poolsRefresh').addEventListener('click', () => refreshPools().catch(e => toast(e.message, true)));
+
 async function refresh() {
   if (!state.authed) return;
   try { render(await api('/api/overview')); }
   catch (e) { if (e.message !== '未登录') $('#pollState').textContent = '刷新失败: ' + e.message; }
   if (state.tab === 'logs') await refreshLogs();
+  if (state.tab === 'pools') await refreshPools().catch(() => {});
 }
 
 // 轮询只起一次；登录发生在首次访问之后（boot 里 !authenticated 分支）时也要能起来。
@@ -998,6 +1180,7 @@ document.querySelectorAll('nav button').forEach((b) => b.addEventListener('click
   document.querySelectorAll('nav button').forEach(x => x.classList.toggle('on', x === b));
   document.querySelectorAll('section').forEach(s => s.classList.toggle('on', s.id === 'tab-' + b.dataset.tab));
   if (state.tab === 'logs') refreshLogs();
+  if (state.tab === 'pools') refreshPools().catch(() => {});
   if (state.tab === 'drive') refreshDrive();
   if (state.tab === 'onedrive') refreshOnedrive();
 }));
@@ -1541,6 +1724,50 @@ $('#jobRows').addEventListener('click', async (e) => {
     await refresh();
   } catch (err) { toast(err.message, true); }
 });
+
+
+async function poolImport(batch) {
+  const provider = $('#poolImportProvider').value;
+  let accounts;
+  if (batch) {
+    accounts = $('#poolImportBatch').value.split('\n').map(l => l.trim()).filter(Boolean)
+      .map(l => { try { return JSON.parse(l); } catch (e) { return { slug: l, __bad: true }; } });
+    if (!accounts.length) { toast('批量框是空的', true); return; }
+  } else {
+    accounts = [{ slug: $('#poolImportSlug').value.trim(),
+      username: $('#poolImportUser').value.trim(), site: $('#poolImportUser').value.trim(),
+      token: $('#poolImportToken').value }];
+  }
+  const out = $('#poolImportResult');
+  out.textContent = '探针验证中…';
+  try {
+    const res = await api('/api/accounts/import', { method: 'POST', body: { provider, accounts } });
+    out.textContent = formatImportResults(res.results);
+    await refreshPools();
+  } catch (e) {
+    // 422 时服务端仍带逐条结果（F2）：逐条展示 results[].error；无逐条信息才退回 message。
+    const results = (e.data && Array.isArray(e.data.results)) ? e.data.results : null;
+    if (results && results.length) {
+      out.textContent = formatImportResults(results);
+      const failed = results.filter(r => !r.ok).length;
+      toast(`导入失败：${failed} 条未通过探针（详见下方逐条原因）`, true);
+    } else {
+      out.textContent = e.message;
+      toast(e.message, true);
+    }
+  } finally {
+    // F3：失败（含 catch）也清空口令输入，避免明文 token 留在页面输入框里。
+    if (batch) { $('#poolImportBatch').value = ''; } else { $('#poolImportToken').value = ''; }
+  }
+}
+
+function formatImportResults(results) {
+  return (results || []).map(r =>
+    `${r.slug || '(空)'}: ${r.ok ? '已导入 → ' + r.token_file : '失败 ' + (r.error_code || '') + ' ' + (r.error || '')}`
+  ).join('\n');
+}
+$('#poolImportBtn').addEventListener('click', () => poolImport(false));
+$('#poolImportBatchBtn').addEventListener('click', () => poolImport(true));
 
 (async function boot() {
   try {
