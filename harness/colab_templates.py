@@ -586,6 +586,7 @@ import base64, hashlib, io, json, os, re, shutil, signal, subprocess, sys, tarfi
 
 BRIDGE_URL = @@BRIDGE_URL@@
 BRIDGE_SHA = @@BRIDGE_SHA@@
+BRIDGE_VERSION = ""
 BRIDGE_BIN = @@BRIDGE_BIN@@
 RELAY = @@RELAY@@
 NAME = @@NAME@@
@@ -742,6 +743,25 @@ def expose_node():
     return (r.stdout or "").strip().lstrip("v")
 
 
+def bridge_version(path=None):
+    """探测指定 bridge 二进制的版本串；失败返回空串（不输出任何敏感信息）。"""
+    binary = str(path or BRIDGE_BIN)
+    try:
+        r = subprocess.run(
+            [binary, "--version"], capture_output=True, text=True, timeout=15
+        )
+        rc = int(getattr(r, "returncode", 1))
+        if rc != 0:
+            return ""
+        out = str(getattr(r, "stdout", "") or "").strip()
+        line = out.splitlines()[0].strip() if out else ""
+        if line.startswith("bridge "):
+            return line.split(None, 1)[1].strip()
+        return line
+    except Exception:
+        return ""
+
+
 def ensure_bridge():
     if os.path.exists(BRIDGE_BIN) and BRIDGE_SHA and sha256_file(BRIDGE_BIN) == BRIDGE_SHA:
         state = "cached"
@@ -769,6 +789,16 @@ def ensure_bridge():
         os.chmod(tmp, 0o755)
         os.replace(tmp, BRIDGE_BIN)
         state = "downloaded"
+    # 版本钉住：sha 相同只证明字节一致；显式期望版本时启动前校验，旧 bridge
+    # 立即以机器可读错误失败，避免落到 dispatch 阶段才静默 exit 20。
+    if BRIDGE_VERSION:
+        got_version = bridge_version(BRIDGE_BIN)
+        if got_version != BRIDGE_VERSION:
+            fail(
+                "__BRIDGE_VERSION_MISMATCH__ bridge_version_mismatch "
+                "expected=%s actual=%s path=%s"
+                % (BRIDGE_VERSION, got_version or "missing", BRIDGE_BIN)
+            )
     # bridge 校验/落盘后必须生成 credtools shim（旧二进制缺 cred 子命令只降级）。
     ensure_bridge_cred_shims()
     return state
@@ -1706,6 +1736,35 @@ def start_bridge():
     if LEASE_EXPIRES:
         env["BRIDGE_LEASE_EXPIRES_AT"] = str(int(LEASE_EXPIRES))
     env["BRIDGE_ACCELERATOR"] = str(ACCELERATOR or "CPU")
+    # bridge 自更新/版本钉住：refresh-lane 需要 URL/sha；期望版本同时写成 canonical
+    # BRIDGE_CRED_LANE_VERSION 与兼容名 BRIDGE_CRED_REQUIRED_VERSION，并透传给
+    # serve 子进程（buildEnvHome 只有 extra/passthrough 两个入口）。未配置时显式
+    # pop 掉宿主继承值，避免旧环境残留把 lane 钉到错误版本。
+    for key, value in (
+        ("BRIDGE_CRED_BRIDGE_URL", BRIDGE_URL),
+        ("BRIDGE_CRED_BRIDGE_SHA256", BRIDGE_SHA),
+        ("BRIDGE_CRED_LANE_VERSION", BRIDGE_VERSION),
+        ("BRIDGE_CRED_REQUIRED_VERSION", BRIDGE_VERSION),
+    ):
+        if str(value or "").strip():
+            env[key] = str(value).strip()
+        else:
+            env.pop(key, None)
+    pass_names = [
+        item.strip()
+        for item in str(os.environ.get("BRIDGE_ENV_PASSTHROUGH") or "").split(",")
+        if item.strip()
+    ]
+    for key in ("BRIDGE_CRED_REQUIRED_VERSION", "BRIDGE_CRED_LANE_VERSION"):
+        if str(BRIDGE_VERSION or "").strip():
+            if key not in pass_names:
+                pass_names.append(key)
+        else:
+            pass_names = [item for item in pass_names if item != key]
+    if pass_names:
+        env["BRIDGE_ENV_PASSTHROUGH"] = ",".join(pass_names)
+    else:
+        env.pop("BRIDGE_ENV_PASSTHROUGH", None)
     # 绝不把 token 放进 argv（ps 可见）；env 只对 root 可读。
     os.makedirs(os.path.dirname(LOG) or "/tmp", exist_ok=True)
     with open(LOG, "ab", buffering=0) as log:

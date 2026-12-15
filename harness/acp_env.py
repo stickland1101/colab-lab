@@ -29,6 +29,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
@@ -38,6 +39,17 @@ import cred  # noqa: E402
 DEFAULT_ENTRY = "bridge/acp-remote"
 DEFAULT_OUT = Path.home() / ".config/bridge/acp-remote.env"
 ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+#: bridge 自更新与版本钉住开关（全部 non-secret）：分发给 lane 的 refresh-lane
+#: 需要 URL/sha 才能在旧二进制上补齐 cred 子命令，并需要 expected version
+#: 拒绝版本漂移。canonical 名字是 BRIDGE_CRED_LANE_VERSION；兼容旧运维仍
+#: 可能设置的 BRIDGE_CRED_REQUIRED_VERSION。
+BRIDGE_UPDATER_KEYS = (
+    "BRIDGE_CRED_BRIDGE_URL",
+    "BRIDGE_CRED_BRIDGE_SHA256",
+    "BRIDGE_CRED_LANE_VERSION",
+    "BRIDGE_CRED_REQUIRED_VERSION",
+)
 
 #: 控制面手写在源环境里的静态 dispatch 开关。acp_env 重渲染时只透传这些
 #: non-secret 路径/开关，避免覆盖生产配置；租约 token 永远走 cred-lease 单独
@@ -51,7 +63,7 @@ STATIC_DISPATCH_KEYS = (
     "BRIDGE_CRED_DECLARATION_FILE",
     "BRIDGE_CRED_LEASE_TOKEN_FILE",
     "BRIDGE_CRED_LEASE_END",
-)
+) + BRIDGE_UPDATER_KEYS
 #: 本文件绝不能包含的值（七值里的 capability token）。
 FORBIDDEN_RENDER_KEYS = ("BRIDGE_CRED_TOKEN",)
 
@@ -65,6 +77,19 @@ def _check_env_value(key: str, value: object) -> str:
     text = str(value)
     if any(ch in text for ch in "\n\r\x00"):
         raise SystemExit(f"{key} 的值含换行/NUL")
+    if key == "BRIDGE_CRED_BRIDGE_URL" and text.strip():
+        try:
+            parsed = urlparse(text.strip())
+            valid = (
+                parsed.scheme in ("http", "https")
+                and bool(parsed.hostname)
+                and not parsed.username
+                and not parsed.password
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            raise SystemExit(f"{key} 必须是 http(s) URL 且不能内嵌凭据")
     return text
 
 
@@ -80,13 +105,23 @@ def extract_env(payload: object) -> dict[str, str]:
 
 
 def static_dispatch_env(source: dict[str, str] | None = None) -> dict[str, str]:
-    """从源环境取出静态 dispatch 开关（只白名单、绝不带 token）。"""
+    """从源环境取出静态 dispatch 开关（只白名单、绝不带 token）。
+
+    显式存在的空值会原样透传（渲染成 ``export KEY=''``），用于清掉进程环境里
+    残留的旧静态开关；canonical 的 BRIDGE_CRED_LANE_VERSION 缺省时可从旧名
+    BRIDGE_CRED_REQUIRED_VERSION 回退补齐。
+    """
     src = os.environ if source is None else source
     out: dict[str, str] = {}
     for key in STATIC_DISPATCH_KEYS:
         value = src.get(key)
-        if value is None or str(value).strip() == "":
-            continue
+        if value is None:
+            if key == "BRIDGE_CRED_LANE_VERSION":
+                legacy = src.get("BRIDGE_CRED_REQUIRED_VERSION")
+                if legacy is not None:
+                    value = legacy
+            if value is None:
+                continue
         out[key] = _check_env_value(key, value)
     return out
 
@@ -133,6 +168,11 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--vault", default="", help="凭证库路径（默认 cred.VAULT_PATH）")
     r.add_argument("--key-file", default="", help="master.key 路径")
     r.add_argument("--dry-run", action="store_true", help="只列 key，不写文件")
+    r.add_argument(
+        "--clear-bridge-updater",
+        action="store_true",
+        help="显式写入空的 bridge 更新 URL/sha/版本键，清除 lane 环境里残留的旧值",
+    )
     args = ap.parse_args(argv)
 
     kwargs = {}
@@ -150,6 +190,9 @@ def main(argv: list[str] | None = None) -> int:
     env = extract_env(payload)
     # 凭证条目本身可以为空，只要源环境里有静态 dispatch 开关也允许渲染。
     env.update(static_dispatch_env())
+    if args.clear_bridge_updater:
+        for key in BRIDGE_UPDATER_KEYS:
+            env[key] = ""
     env.pop("BRIDGE_CRED_TOKEN", None)
     if not env:
         print("acp_env: 凭证条目里没有环境变量", file=sys.stderr)

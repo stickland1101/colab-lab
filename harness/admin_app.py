@@ -274,8 +274,12 @@ class ClaimDenyAuditThrottle:
 
 
 def _detect_required_bridge_version(bridge_bin: str) -> str:
-    """expected lease bridge version: env > local bridge --version > empty."""
-    env_version = str(os.environ.get("BRIDGE_CRED_REQUIRED_VERSION", "") or "").strip()
+    """expected lease bridge version: env > local bridge --version > empty.
+
+    canonical env 为 BRIDGE_CRED_LANE_VERSION，兼容旧名
+    BRIDGE_CRED_REQUIRED_VERSION（顺序由 executor_lease 统一维护）。
+    """
+    env_version = lease._expected_bridge_version(None)
     if env_version:
         return env_version
     path = str(bridge_bin or "")

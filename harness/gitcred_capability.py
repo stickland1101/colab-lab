@@ -433,8 +433,16 @@ def _bridge_version():
 _report = {"ok": False, "marker": "__CRED_REFRESH__"}
 _report["bridge"] = _ensure_bridge()
 _report["scrub"] = scrub_git_cred_staging()
+_report["bridge_version"] = _bridge_version()
 if _report["bridge"].get("state") == "failed":
     _report["reason"] = "bridge_update_failed"
+elif EXPECTED_VERSION and _report["bridge_version"] != EXPECTED_VERSION:
+    # 旧 bridge（哪怕 sha 相同或没有 cred 子命令）必须在安装 shim 前给出显式
+    # 版本漂移错误，不能退化成下游 dispatch 的静默 exit 20。
+    _report["reason"] = "bridge_version_mismatch:%s->%s" % (
+        _report["bridge_version"] or "missing",
+        EXPECTED_VERSION,
+    )
 else:
     try:
         _shims = ensure_bridge_cred_shims(
@@ -456,17 +464,17 @@ else:
     _install = _report.get("install") if isinstance(_report.get("install"), dict) else {}
     if _report["bridge"].get("state") == "failed":
         _reason = "bridge_update_failed"
+    elif EXPECTED_VERSION and _report["bridge_version"] != EXPECTED_VERSION:
+        _reason = "bridge_version_mismatch:%s->%s" % (
+            _report["bridge_version"] or "missing",
+            EXPECTED_VERSION,
+        )
     elif _install.get("state") != "installed":
         _reason = "cred_install_" + str(_install.get("reason") or _install.get("state") or "failed")
     elif not _report["helper_found"]:
         _reason = "cred_helper_missing"
     elif not _report["lease_found"]:
         _reason = "cred_lease_missing"
-    elif EXPECTED_VERSION and _report["bridge_version"] != EXPECTED_VERSION:
-        _reason = "bridge_version_mismatch:%s->%s" % (
-            _report["bridge_version"] or "missing",
-            EXPECTED_VERSION,
-        )
     _report["reason"] = _reason
     _report["ok"] = not _reason
 print("__CRED_REFRESH__ " + json.dumps(_report, sort_keys=True, default=str), flush=True)

@@ -1344,7 +1344,8 @@ class LeaseConfig:
     #: BRIDGE_CRED_* 七值并把 helper 指向 ``!cred-git-helper``；缺失 fail-closed。
     gitcred_capability: bool = False
     #: existing-lease cred refresh：期望租约 bridge 版本（AdminApp 从本地
-    #: ``bridge --version`` 或 env BRIDGE_CRED_REQUIRED_VERSION 填入）。
+    #: ``bridge --version`` 或 env BRIDGE_CRED_LANE_VERSION /
+    #: BRIDGE_CRED_REQUIRED_VERSION 填入）。
     bridge_version: str = ""
     #: 每租约刷新最小间隔（秒；force 可绕过）；单轮 ensure 最多刷新数。
     cred_refresh_backoff_s: float = 300.0
@@ -2101,6 +2102,27 @@ def _mcp_proxy_sources() -> dict[str, str]:
         return {}
 
 
+#: 期望 bridge 版本的显式 env 覆盖：canonical 名与旧兼容名。
+BRIDGE_CRED_VERSION_ENV_KEYS = (
+    "BRIDGE_CRED_LANE_VERSION",
+    "BRIDGE_CRED_REQUIRED_VERSION",
+)
+
+
+def _expected_bridge_version(cfg: LeaseConfig | None = None) -> str:
+    """权威期望版本顺序：显式 env 覆盖 > 配置（admin 从受管 bridge 探测）。
+
+    env 放前面，control plane 才能在本地 --bridge-bin 仍旧时把期望版本钉到
+    发布版本；canonical 的 BRIDGE_CRED_LANE_VERSION 优先于兼容旧名
+    BRIDGE_CRED_REQUIRED_VERSION。
+    """
+    for key in BRIDGE_CRED_VERSION_ENV_KEYS:
+        value = str(os.environ.get(key, "") or "").strip()
+        if value:
+            return value
+    return str(getattr(cfg, "bridge_version", "") or "").strip()
+
+
 def _executor_render_values(cfg: LeaseConfig) -> dict[str, Any]:
     """bootstrap 模板里的 loader 占位符；所有值都是非秘密文本/整数。"""
     bundle = _executor_bundle(cfg)
@@ -2196,6 +2218,14 @@ def build_bootstrap(
             "ACCELERATOR": cfg.display_accelerator,
         },
     )
+    # 版本钉住仅在显式期望版本存在时改写模板字面量；默认空保持既有渲染字节不变。
+    expected_version = _expected_bridge_version(cfg)
+    if expected_version:
+        rendered = rendered.replace(
+            'BRIDGE_VERSION = ""',
+            "BRIDGE_VERSION = " + _quote(expected_version),
+            1,
+        )
     # V1 裁决已定：默认渲染恒追加后缀（env 开关可覆盖渲染默认，字节不一致
     # 但默认关时 wait_for_bridge 立即返回）。include_blocking_wait=False 只
     # 用于阻塞配置下 _bootstrap 的首阶段 cell：该 cell 只启动 serve 并
@@ -4045,13 +4075,7 @@ class LeaseManager:
 
     @staticmethod
     def _cred_refresh_expected_version(cfg: LeaseConfig | None = None) -> str:
-        # 权威顺序：显式 env 覆盖 > 配置（admin 从受管 bridge 二进制探测）。
-        # env 放前面，control plane 才能在本地 --bridge-bin 仍旧时把期望版本
-        # 钉到发布版本，避免把旧 lane 的旧版本误判成 current。
-        env_value = str(os.environ.get("BRIDGE_CRED_REQUIRED_VERSION", "") or "").strip()
-        if env_value:
-            return env_value
-        return str(getattr(cfg, "bridge_version", "") or "").strip()
+        return _expected_bridge_version(cfg)
 
     @staticmethod
     def _cred_refresh_stale_state(
@@ -7132,18 +7156,24 @@ class LeaseManager:
         finally:
             self._forget(threading.current_thread())
 
-    def _capability_health_drift(self, doc: dict[str, Any] | None) -> str:
+    def _capability_health_drift(
+        self, doc: dict[str, Any] | None, expected_version: str = ""
+    ) -> str:
         """镜像 bridge checkLaneCredPlane：从 /v1/health 判断执行端是否够新。
 
         旧执行端不报 bridge_version / cred_plane / cred_helper（omitempty），
-        这正是“旧租约一直跑旧 bridge、helper 不存在”的静默情形。返回空串
-        表示 capability 就绪；否则返回可分类的短原因（无任何凭据值）。
+        这正是“旧租约一直跑旧 bridge、helper 不存在”的静默情形。有权威期望
+        版本时还要求 bridge_version 精确匹配，防止只有版本漂移（sha 未变）时
+        静默放过。返回空串表示 capability 就绪；否则返回可分类短原因（无凭据值）。
         """
         if not isinstance(doc, dict):
             return ""
         version = str(doc.get("bridge_version") or "").strip()
         if not version:
             return "bridge_version_missing"
+        expected = str(expected_version or "").strip()
+        if expected and version != expected:
+            return "version_mismatch:%s->%s" % (version, expected)
         plane = doc.get("cred_plane")
         features = [str(x) for x in plane] if isinstance(plane, (list, tuple)) else []
         if "dispatch-env" not in features:
@@ -7327,6 +7357,7 @@ class LeaseManager:
         capability = gitcred_capability_enabled(self.cfg)
         desired = str(getattr(self.cfg, "bridge_sha256", "") or "").strip().lower()
         actual = str(rec.get("bridge_sha256") or "").strip().lower()
+        expected_version = self._cred_refresh_expected_version(cfg)
         drift = ""
         doc = health_doc
         if desired and actual != desired:
@@ -7334,7 +7365,7 @@ class LeaseManager:
         elif capability and self._serve_surface_available(cfg.name):
             if doc is None:
                 _avail, doc = self._serve_health_doc(cfg.name)
-            why = self._capability_health_drift(doc)
+            why = self._capability_health_drift(doc, expected_version)
             if why:
                 drift = "capability_health:" + why
         if not drift:
@@ -7410,7 +7441,7 @@ class LeaseManager:
                     attempted_at=now,
                 )
                 return True
-            why = self._capability_health_drift(doc)
+            why = self._capability_health_drift(doc, expected_version)
             if why:
                 self._mark_bridge_refresh_failed(
                     lease_id,

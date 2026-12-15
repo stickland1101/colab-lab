@@ -41,6 +41,19 @@ lane 分支：`fix/colab-gitcred-envfile-20261214`
 `BRIDGE_CRED_TOKEN` 无论来自源环境还是凭证 payload 都**不渲染**；租约 token
 仍由 `cred-lease` 写独立的 0600 `lease.token`。原有凭证 payload 键渲染不变。
 
+bridge 自更新与版本钉住（2026-12-15 补充）同样属于静态非秘密开关，一并透传：
+
+- `BRIDGE_CRED_BRIDGE_URL`（必须是 http/https 且不含内嵌凭据）
+- `BRIDGE_CRED_BRIDGE_SHA256`
+- `BRIDGE_CRED_LANE_VERSION`（canonical；`BRIDGE_CRED_REQUIRED_VERSION` 兼容旧名）
+
+源环境里显式存在的空值会渲染为 `export KEY=''` 以清掉进程环境里的旧残留；
+`render --clear-bridge-updater` 可显式写入这四个键的空值。lane bootstrap 会把
+期望版本同时注入 serve 环境（`BRIDGE_CRED_LANE_VERSION` /
+`BRIDGE_CRED_REQUIRED_VERSION`）并追加到 `BRIDGE_ENV_PASSTHROUGH`，启动前用
+`bridge --version` 校验；不匹配立即报 `bridge_version_mismatch`，不落到
+dispatch 阶段静默 exit 20。
+
 ## 3. 启用方式（无新开关）
 
 继续用现有 capability 开关开启该路径：
