@@ -3780,22 +3780,36 @@ class KaggleLeaseController:
                 )
                 continue
             new = self._start_lease(account, now, slot=slot, predecessor=rec)
-            if new is not None:
-                latency = int(now - _as_float(rec.get("successor_since"), now))
-                rec["successor_needed"] = False
-                rec["successor_latency_s"] = latency
-                rec["successor_ref"] = new["id"]
-                rec["successor_next_at"] = 0
-                rec["successor_gate"] = ""
+            if new is None:
+                # push 失败（或预算竞态）与“无号可接”同口径：累计 attempts 并
+                # 退避，避免每 tick 都烧一次 starts 预算（与 lead successor 一致）。
+                attempts = _as_int(rec.get("successor_attempts")) + 1
+                delay = self._successor_delay(attempts)
+                rec["successor_attempts"] = attempts
+                rec["successor_next_at"] = int(now + delay)
+                rec["successor_backoff_s"] = int(delay)
                 rec["updated"] = now
                 self.store.upsert(rec)
-                survival_log.record(
-                    "kaggle", rec.get("account") or "", rec["id"], survival_log.EVENT_SUCCESSOR,
-                    {"successor_id": new["id"], "gap_s": latency}, ts=now,
+                _log(
+                    f"successor_push_failed id={rec['id']} account={account.slug} "
+                    f"attempts={attempts} backoff_s={int(delay)}"
                 )
-                started += 1
-                if latency > self.cfg.successor_target_s:
-                    _log(f"successor_slow latency={latency}s target={self.cfg.successor_target_s}s")
+                continue
+            latency = int(now - _as_float(rec.get("successor_since"), now))
+            rec["successor_needed"] = False
+            rec["successor_latency_s"] = latency
+            rec["successor_ref"] = new["id"]
+            rec["successor_next_at"] = 0
+            rec["successor_gate"] = ""
+            rec["updated"] = now
+            self.store.upsert(rec)
+            survival_log.record(
+                "kaggle", rec.get("account") or "", rec["id"], survival_log.EVENT_SUCCESSOR,
+                {"successor_id": new["id"], "gap_s": latency}, ts=now,
+            )
+            started += 1
+            if latency > self.cfg.successor_target_s:
+                _log(f"successor_slow latency={latency}s target={self.cfg.successor_target_s}s")
         return started
 
     # —— 首次填充 / 替补 ——

@@ -936,6 +936,30 @@ def test_successor_retry_uses_exponential_backoff(tmp_path):
     assert len(api.pushed) == 2
 
 
+def test_successor_push_failure_counts_attempt_and_sets_backoff(tmp_path):
+    """普通 successor 的 push 失败要像 lead/无号路径一样累计 attempts 并退避。"""
+    ctrl, api, _ = make_ctrl(tmp_path)
+    rec = active_lease(ctrl)
+    api.push_error = RuntimeError("no network")
+    api.statuses[rec["ref"]] = "error"
+    ctrl.reconcile(now=T0 + 60)
+    dead = ctrl.store.get(rec["id"])
+    assert dead["successor_needed"] is True
+    assert dead["successor_attempts"] == 1
+    assert dead["successor_backoff_s"] == ctrl.cfg.successor_backoff_s
+    assert dead["successor_next_at"] == int(T0 + 60 + ctrl.cfg.successor_backoff_s)
+    # 退避窗口内不重试，也不再多扣 starts 预算。
+    used = ctrl.budget.used("balsercamps", T0 + 65)
+    ctrl.reconcile(now=T0 + 65)
+    assert ctrl.store.get(rec["id"])["successor_attempts"] == 1
+    assert ctrl.budget.used("balsercamps", T0 + 65) == used
+    # 窗口到期 → 第 2 次失败，退避翻倍。
+    ctrl.reconcile(now=T0 + 60 + ctrl.cfg.successor_backoff_s)
+    dead = ctrl.store.get(rec["id"])
+    assert dead["successor_attempts"] == 2
+    assert dead["successor_backoff_s"] == ctrl.cfg.successor_backoff_s * 2
+
+
 def test_push_failure_leaves_no_lease_and_consumes_budget(tmp_path):
     ctrl, api, _ = make_ctrl(tmp_path)
     api.push_error = RuntimeError("no network")
