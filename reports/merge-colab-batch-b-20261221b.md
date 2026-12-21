@@ -107,9 +107,9 @@ POST_MERGE_PYTEST_RC=0
 | 源支删除 | `git push origin --delete fix/kaggle-verify7-20261221` | `- [deleted]` / `DELETE_SOURCE_RC=0` |
 | 源支复核 | `git ls-remote origin refs/heads/fix/kaggle-verify7-20261221` | 空（已删除） |
 
-- 403 清单：**无**（beta 推送、源支删除均成功）。
+- 403 清单：beta 推送、源支删除均**无** 403。仅本报告支首次 `--force-with-lease` 推送被 403（服务端禁 force）；改在远端 tip 上合并后 fast-forward 推送成功：`f2a5f9f..ffd388e`。
 - `main` 未动：`d1fe1e090bff83540d22a0e8b74f3a7de00e20c5`。
-- 本报告支 `fix/merge-colab-batch-20261221b` 另行推送（见 lane_notify / 分支头）。
+- 本报告支 `fix/merge-colab-batch-20261221b`：`f2a5f9f..ffd388e`（fast-forward，`PUSH_LANE_RC=0`）。
 
 ## 5. Kaggle supply evidence
 
