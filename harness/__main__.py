@@ -37,6 +37,7 @@ TOOLS: dict[str, str] = {
     "kaggle-lease": "kaggle_lease",
     "kaggle-autostart": "kaggle_autostart",
     "modelscope-lease": "modelscope_lease",
+    "replenish-canary": "replenish_canary",
 }
 
 
