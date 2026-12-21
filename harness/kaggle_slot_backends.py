@@ -191,10 +191,16 @@ def dynamic_ports(
     docs = template_docs(directory)
     slugs = [slug] if slug else _kaggle_slugs(docs)
     out: dict[str, int] = {}
+    reserved: set[int] = set()
     for one in slugs:
-        for slot, info in slot_ports(one, MAX_SLOTS, directory=directory).items():
+        # 跨账号也共享一份已分配端口集合：每个 slug 各自从 19024 重新起算
+        # 会让两个账号的 slot>=5 撞到同一端口。
+        for slot, info in slot_ports(
+            one, MAX_SLOTS, directory=directory, reserved=reserved
+        ).items():
             if info["source"] == "dynamic":
                 out[info["name"]] = int(info["port"])
+                reserved.add(int(info["port"]))
     return out
 
 

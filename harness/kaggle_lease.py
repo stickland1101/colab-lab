@@ -3817,6 +3817,10 @@ class KaggleLeaseController:
     def _ensure_pool(self, now: float) -> int:
         """为启用账号补齐空槽；有 pending successor 的账号留给接班逻辑。
 
+        0→1 恢复优先：账号 live=0 时不得因 pending successor 的退避
+        （``successor_next_at``）整账号让路，否则全 lost 后首台会被退避窗口
+        挡住（verify5-C 现场：门已 ``no_live_cold_start`` 仍 pushes=0）。
+
         2026-12-13 lead time：除了逐槽占用检查，再加一道“live 总数 < max_concurrent”
         硬门。提前推送的 successor 占用的是另一槽，前代退休后该槽会空出来；
         没有这道门就会一边有 in-flight successor、一边把空槽又填满，实际把
@@ -3824,13 +3828,30 @@ class KaggleLeaseController:
         """
         if not self.cfg.provisioning:
             return 0
-        pending_accounts = {
-            r.get("account") for r in self.store.all() if r.get("successor_needed")
+        pending = [r for r in self.store.all() if r.get("successor_needed")]
+        pending_accounts = {r.get("account") for r in pending}
+        # 真正 push 失败后的退避要尊重：否则 _start_successors 刚失败写回
+        # successor_next_at，_ensure_pool 又以 0→1 为由同 tick 再推一次，
+        # 退避失效且重复烧 starts 预算。attempts=0 的 next_at 只是相位门
+        # 写回的等待时刻，不应挡住冷启动。
+        push_backoff_accounts = {
+            r.get("account")
+            for r in pending
+            if _as_int(r.get("successor_attempts")) > 0
+            and now < _as_float(r.get("successor_next_at"))
         }
         started = 0
         marker = self._sentinel_marker()
         for account in self.accounts:
-            if not account.enabled or account.slug in pending_accounts:
+            if not account.enabled:
+                continue
+            if account.slug in pending_accounts and (
+                self._live_count(account, self.store.all()) > 0
+                or account.slug in push_backoff_accounts
+            ):
+                # live>0 才把账号留给接班逻辑；live=0 时只有“相位门等待”
+                # 的 successor_next_at 不能阻断 0→1 的首次补台，push 失败的
+                # 指数退避仍然生效。
                 continue
             if self._live_count(account, self.store.all()) >= max(1, account.max_concurrent):
                 continue
