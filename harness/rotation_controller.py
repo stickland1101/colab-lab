@@ -614,26 +614,39 @@ def read_relay_target_evidence(
     doc = _read_json(path or default_relay_status_path()) or {}
     groups = doc.get("groups") if isinstance(doc.get("groups"), list) else []
     agent_backends: set[str] = set()
-    has_backend_agents = False
+    #: 每个 group：(该 group 声明的 backend 名, agents 里的 backend 名或 None)。
+    #: None = 该 group 没给 agents 列表（无证据）。否定判断（“列表里没有它
+    #: → 没有执行端”）只能落在声明了该 backend 的每个 group 都有 agents 证据时，
+    #: 否则多 group（colab relay / kaggle relay 各一个）会互相串证。
+    group_agents: list[tuple[set[str], set[str] | None]] = []
     for group in groups:
         if not isinstance(group, dict):
             continue
+        declared = {
+            item.get("name")
+            for item in (group.get("backend_states") or [])
+            if isinstance(item, dict) and isinstance(item.get("name"), str)
+        }
         raw = group.get("agents")
         if not isinstance(raw, list):
+            if declared:
+                group_agents.append((declared, None))
             continue
+        names: set[str] = set()
         for agent in raw:
             if not isinstance(agent, dict):
                 continue
             backend = agent.get("backend")
             if isinstance(backend, str) and backend:
-                has_backend_agents = True
-                agent_backends.add(backend)
+                names.add(backend)
             name = agent.get("name")
             # 只有恰好等于已知 backend 名时才当作 backend 证据；
             # "pi"/"claude" 这类 agent 类型名不能误判成后端在线。
             if isinstance(name, str) and name in states:
-                has_backend_agents = True
-                agent_backends.add(name)
+                names.add(name)
+        if declared:
+            group_agents.append((declared, names))
+        agent_backends |= names
     evidence: dict[str, dict[str, Any]] = {}
     for name, state in states.items():
         port = _addr_port(state.get("addr"))
@@ -653,9 +666,12 @@ def read_relay_target_evidence(
                     break
         if connected is None and name in agent_backends:
             connected = True
-        if connected is None and has_backend_agents and name not in agent_backends:
-            # group.agents 明确列了 backend，这里没有 → 该端没有执行端。
-            connected = False
+        if connected is None and name not in agent_backends:
+            # 只有“声明了该 backend 的每个 group 都给了 agents 列表、且都没有它”
+            # 才是明确的“没有执行端”；任一 group 缺 agents 字段 → 未知（None）。
+            owning = [names for declared, names in group_agents if name in declared]
+            if owning and all(names is not None and name not in names for names in owning):
+                connected = False
         if connected is None and not state.get("listen"):
             connected = False
         evidence[name] = {

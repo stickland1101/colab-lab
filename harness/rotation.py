@@ -2017,6 +2017,9 @@ def _capacity_actions(
     stopped_ids = {a.lease_id for a in out.actions if isinstance(a, StopLease)}
     promoted_ids = {a.lease_id for a in out.actions if isinstance(a, Promote)}
     live = [lease for lease in leases if lease.id not in stopped_ids]
+    # 可服务口径单一真相源：``serviceable_leases`` 只看 ACTIVE+可达；
+    # 不看可达性的差集就是被 relay/探活证据剔除的台数（归因用，不参与调度）。
+    ready = serviceable_leases(live)
     serving = len(serviceable_leases(live, unreachable))
     warm_left = [
         lease
@@ -2054,6 +2057,29 @@ def _capacity_actions(
         "min_serving": floor,
         "max_serving": cap,
         "gap": max(0, floor - serving),
+        # 台数变薄的归因输入（只读派生，不参与任何调度判定）：
+        # * accounts：启用账号数 N；floor/max_serving 都由它推导，N 变小本身
+        #   就会让下限变低，不一定是补位失效（thin-verify H2）；
+        # * unreachable：status=ACTIVE 却被可达性剔除的租约数（relay agents /
+        #   /v1/health 证据为 False，正是 relay 台数掉线的口径）；
+        # * starting/starting_stalled：bring-up 中的租约数与超过 grace 的卡住数；
+        # * backoff_accounts：仍在 bring-up/死亡/短认领退避里的账号数（退避饱和
+        #   时 pick_account 会无号可选，只能报 min_serving_unmet）。
+        "accounts": n,
+        "unreachable": len(ready) - serving,
+        "starting": len(starting),
+        "starting_stalled": len(stalled),
+        "backoff_accounts": sum(
+            1
+            for acc in accounts
+            if acc.enabled
+            and max(
+                float(acc.backoff_until or 0.0),
+                float(acc.death_backoff_until or 0.0),
+                float(acc.short_claim_backoff_until or 0.0),
+            )
+            > now
+        ),
         "warm_present": bool(warm_left),
         "warm_valid": bool(warm_valid),
         "top_up": None,

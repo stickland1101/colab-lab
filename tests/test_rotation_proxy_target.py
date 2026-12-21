@@ -288,6 +288,64 @@ class TargetSelectionTest(ProxyTargetFixture):
             [a for a in self.state()["alerts"] if a["kind"] == "proxy_target_retarget"]
         )
 
+    def test_agents_evidence_does_not_leak_across_groups(self):
+        # 2026-12-22 thin3：relay-status 可含多个 group（colab relay 18881 /
+        # kaggle relay 18882 各一个）。一个 group 的 agents 列表不能替另一个
+        # 没给 agents 的 group 做“没有执行端”的否定判断：那是未知，必须回落
+        # 到 /v1/health 探活，而不是把健康后端判死（判死会挡住 successor 接管）。
+        self.relay_status_path.parent.mkdir(parents=True, exist_ok=True)
+
+        def write_doc(groups: list[dict]) -> None:
+            self.relay_status_path.write_text(
+                json.dumps({"version": 1, "updated": NOW, "groups": groups})
+            )
+
+        write_doc(
+            [
+                {
+                    "id": "18881",
+                    "listen": "127.0.0.1:18881",
+                    "agents": [{"backend": "colab-a"}],
+                    "backend_states": [
+                        {"name": "colab-a", "addr": "127.0.0.1:19002", "listen": True}
+                    ],
+                },
+                {
+                    "id": "18882",
+                    "listen": "127.0.0.1:18882",
+                    # 没有 agents 字段：该 group 的执行端连接数未知。
+                    "backend_states": [
+                        {"name": "kaggle-x", "addr": "127.0.0.1:19018", "listen": True}
+                    ],
+                },
+            ]
+        )
+        ev = rc.read_relay_target_evidence(self.relay_status_path, now=NOW)
+        self.assertIsNotNone(ev)
+        self.assertTrue(ev["colab-a"]["connected"])
+        self.assertIsNone(
+            ev["kaggle-x"]["connected"],
+            "没有 agents 证据的 group 不能因别组 agents 被判 False",
+        )
+
+        # 同一 group 内 agents 明确不含 → 仍必须是明确的 False。
+        write_doc(
+            [
+                {
+                    "id": "18881",
+                    "listen": "127.0.0.1:18881",
+                    "agents": [{"backend": "colab-a"}],
+                    "backend_states": [
+                        {"name": "colab-a", "addr": "127.0.0.1:19002", "listen": True},
+                        {"name": "colab-b", "addr": "127.0.0.1:19003", "listen": True},
+                    ],
+                }
+            ]
+        )
+        ev = rc.read_relay_target_evidence(self.relay_status_path, now=NOW)
+        self.assertTrue(ev["colab-a"]["connected"])
+        self.assertFalse(ev["colab-b"]["connected"])
+
 
 if __name__ == "__main__":
     unittest.main()

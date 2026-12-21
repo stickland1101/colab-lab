@@ -1338,6 +1338,39 @@ class MinServingPlanTest(unittest.TestCase):
         self.assertTrue(p.pool_state["gap"] > 0)
         self.assertFalse(p.pool_state["warm_present"])
 
+    def test_pool_state_exposes_thinning_attribution(self):
+        # 台数变薄时只看 serviceable/gap 分不清：N 变小、relay 掉线、bring-up
+        # 卡住、退避饱和都会让 serviceable 降。这些归因输入必须随 last_plan
+        # 落盘可巡检（不参与调度判定）。
+        accounts = self._accounts(8)  # N=8 → floor=4, cap=7
+        accounts[7] = acc("acct7", "colab-h", backoff_until=NOW + 300)
+        p = rot.plan(
+            NOW,
+            cfg(),
+            accounts,
+            [
+                lease("L1", "acct0", "colab-a", expires_at=NOW + 6 * HOUR),
+                lease(
+                    "L2", "acct1", "colab-b", role=rot.ROLE_POOL, status=rot.STARTING,
+                    started=NOW - 30, expires_at=NOW + 6 * HOUR,
+                ),
+                lease(
+                    "L3", "acct2", "colab-c", role=rot.ROLE_POOL, status=rot.STARTING,
+                    started=NOW - 600, expires_at=NOW + 6 * HOUR,
+                ),
+            ],
+            unreachable_backends={"colab-a"},
+        )
+        self.assertEqual(p.pool_state["accounts"], 8)
+        # 只有 colab-a 是 ACTIVE 且被可达性剔除；两条 pool 还在 STARTING
+        # （READY 才算可服务）→ serviceable=0，被剔除的台数归因到 unreachable。
+        self.assertEqual(p.pool_state["serviceable"], 0)
+        self.assertEqual(p.pool_state["unreachable"], 1)
+        # L2 刚起（30s）不算卡住；L3 已 600s > bringup_grace_s(120) 算卡住。
+        self.assertEqual(p.pool_state["starting"], 2)
+        self.assertEqual(p.pool_state["starting_stalled"], 1)
+        self.assertEqual(p.pool_state["backoff_accounts"], 1)
+
     def test_min_serving_tops_up_pool_when_warm_ready(self):
         # active + READY warm = 2 < floor 3 → 同一 tick 建 pool 补到下限。
         p = rot.plan(
