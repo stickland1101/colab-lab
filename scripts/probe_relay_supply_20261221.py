@@ -527,22 +527,29 @@ def determination(
     if agents.get("status") != "ok":
         return {"verdict": "UNKNOWN", "reason": "relay agents source missing"}
     age = relay_status.get("age_s")
-    if relay_status.get("status") == "ok" and relay_status.get("dash_stale"):
-        return {
-            "verdict": "UNKNOWN",
-            "reason": f"relay evidence age={age}s > {DASH_EVIDENCE_STALE_S}s; cannot judge",
-        }
+    relay_stale = bool(
+        relay_status.get("status") == "ok" and relay_status.get("dash_stale")
+    )
     zombie = recon.get("lease_only_zombie") or []
     live = recon.get("health_live") or []
     unverified = recon.get("lease_only_unverified") or []
     if zombie and not unverified:
+        # 端口探活是当场证据，不依赖 relay 快照新鲜度；relay 只影响 agent 归属。
         colab_live = sum(1 for n in live if _pool_of(n) == "colab")
         return {
             "verdict": "LEASES_STALE",
             "reason": f"{len(zombie)} active lease backend(s) have no live executor",
+            "relay_evidence_age_s": age,
+            "relay_evidence_stale": relay_stale,
             "real_supply_lower_bound": len(live),
             "colab_supply_lower_bound": colab_live,
             "colab_p0": colab_live < min_colab,
+        }
+    if relay_stale:
+        return {
+            "verdict": "UNKNOWN",
+            "reason": f"relay evidence age={age}s > {DASH_EVIDENCE_STALE_S}s; cannot judge",
+            "relay_evidence_age_s": age,
         }
     if live and not zombie and not unverified:
         return {

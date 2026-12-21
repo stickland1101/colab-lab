@@ -29,7 +29,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PROBE = ROOT / "scripts" / "probe_relay_supply_20261221.py"
 ACCEPT = ROOT / "scripts" / "accept_relay_supply_20261221.py"
-KAGGLE_SIM = ROOT / "harness" / "kaggle_stagger_sim.py"
+CONTROLLER_SMOKE = ROOT / "tests" / "smoke_bringup_backoff_counted_20261220.py"
 NOW = 1_000_000_000.0
 CHECKS: list[tuple[str, bool, str]] = []
 
@@ -329,31 +329,10 @@ def main() -> int:
             proc = run([sys.executable, str(ACCEPT), "--samples", str(one_sample)])
             check("单样本 → UNKNOWN rc3", proc.returncode == 3 and "verdict=UNKNOWN" in proc.stdout, f"rc={proc.returncode}")
 
-            print("== 控制器：真实 KaggleLeaseController 短仿真 ==")
-            proc = run(
-                [
-                    sys.executable,
-                    str(KAGGLE_SIM),
-                    "--hours",
-                    "8",
-                    "--warmup-h",
-                    "2",
-                    "--queue-h",
-                    "1",
-                    "--json",
-                ],
-                timeout=300,
-            )
-            check("kaggle_stagger_sim rc=0", proc.returncode == 0, f"rc={proc.returncode}")
-            try:
-                sim = json.loads(proc.stdout)
-                check(
-                    "仿真有在线数口径",
-                    "online_min" in sim and "checks" in sim,
-                    str(sorted(sim)[:8]),
-                )
-            except ValueError:
-                check("仿真输出 JSON", False, "stdout 不是 JSON")
+            print("== 控制器：真实 RotationController.tick dry-run（合成快照）==")
+            proc = run([sys.executable, str(CONTROLLER_SMOKE)], timeout=120)
+            check("controller smoke rc=0", proc.returncode == 0, f"rc={proc.returncode}")
+            check("controller smoke 打印 SMOKE_OK", "SMOKE_OK" in proc.stdout)
         finally:
             for server in fx["servers"]:  # type: ignore[union-attr]
                 server.shutdown()
