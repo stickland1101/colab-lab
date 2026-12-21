@@ -49,12 +49,47 @@ c7191b9 docs: dedup inventory checkpoint (hypotheses + family quantification)
 
 净 diff（`9af8612..f113a73`）：10 文件，+1625/−8；代码面仅 `harness/rotation.py`、`harness/rotation_controller.py`、`tests/test_rotation.py`，其余为新增测试/冒烟/报告。
 
-## 3. 待续项（本 checkpoint 之后完成）
+## 3. 独立验收（已完成的实测）
 
-- [ ] 整树门：beta 树上全量 pytest，并与 main 基线失败集合对比
-- [ ] 部署形态：Dockerfile ENTRYPOINT/CMD、`docker/entrypoint.sh` 真起、admin 健康出口
-- [ ] shadow 出口：`supply_policy.evaluate_supply` shadow 模式 `consumed=false` 不消费
-- [ ] 回滚点：候选 `9af8612`（main）/ `1a6b887`（前一 beta），核对可达与差异
+在 `/tmp/verify-beta`（`git archive origin/beta` 解出，不写共享仓）执行：
+
+```text
+$ python3 -m pytest -q -p no:cacheprovider tests/test_rotation.py tests/test_rotation_controller.py tests/test_colab_supply_thin2_20261221.py
+337 passed, 8 subtests passed in 5.52s
+TARGET_RC=0
+```
+
+真实 key-path 冒烟（非 mock：真跑 `RotationController.tick()`、真 `mgr.create`、真写策略/状态、真调用 `supply_policy.evaluate_supply`）：
+
+```text
+$ PYTHONPATH=harness python3 tests/smoke_colab_supply_thin2_20261221.py
+SMOKE_OK
+SMOKE_RC=0
+```
+
+冒烟关键输出：`actions=["CreateLease"]`、`policy_seen_at_create={"colab-c": true}`、`pool_state.serviceable=2/min_serving=4/gap=2/stagger_bypass="below_min_serving"`、`primary_cooldown_until=0.0`、`shadow_outlet={"mode":"shadow","consumed":false,...}`。
+
+### 3.1 shadow 出口（代码级）
+
+`harness/supply_policy.py::evaluate_supply`：`enabled=False` 只写 shadow JSONL 并返回 `{"mode":"shadow","consumed":False}`，不调用 `BudgetGate.admit`/不扣预算、不建租约；`enabled=True` 才走 `admit(consume=True)` 返回 `consumed=True`。出口即 `enabled` 开关 + JSONL 可回放对比（`replay_compare`）。测试 `test_shadow_*` / `test_live_mode_consumes_global_budget` 覆盖。
+
+### 3.2 部署形态 / entrypoint 真起
+
+- `Dockerfile`：`ENTRYPOINT ["/usr/local/bin/entrypoint"]`，`CMD ["admin", "--host", "0.0.0.0", "--port", "8790"]`，`HEALTHCHECK` 打 `/api/session`；entrypoint 在 git 中为 `100755`。
+- `docker/entrypoint.sh`：`bash -n` rc=0；`cd /app` 后 `exec python3 -m harness "$@"`，默认参数与 CMD 一致。
+- 真起验证：临时把 `/app` 指向解出的 beta 树，设置隔离 `HOME`/state 与一次性本地口令后，执行 `docker/entrypoint.sh admin --host 127.0.0.1 --port 18790`；`curl -fsS http://127.0.0.1:18790/api/session` 返回 `{"authenticated": false, "configured": true}`（rc=0），随后主动 kill（退出 143），并已删除 `/app` 链接。
+- 未构建镜像（本沙箱无 docker）：镜像层只能按 Dockerfile 静态核对，标注为限制而非 PASS。
+
+### 3.3 回滚点
+
+- `9af8612`（main 头，beta 的祖先）：`9af8612..beta` = 8 个提交。
+- `1a6b887`（本批合入前的 beta 头，beta 的祖先）：`1a6b887..beta` = 4 个提交。
+- `6187205`（本批 no-ff 合并提交，beta 的祖先）。
+- 三个点均可达；部署回滚可用前一镜像 tag 或回退到 `9af8612`/`1a6b887`，状态文件（vault/租约）不随代码回滚删除。
+
+## 4. 待续项
+
+- [ ] 整树门：beta 全量 pytest 仍在跑（15:49 启动；慢测在约 92% 处长时间 CPU/IO，未死锁；最终失败清单与 main 基线对比后落定）
 - [ ] 最终 GO/HOLD 判定 + keeper 催部署清单
 
 状态：**CHECKPOINT / IN-PROGRESS**（尚未 DONE）。
