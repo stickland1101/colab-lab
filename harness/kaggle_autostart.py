@@ -166,13 +166,22 @@ def controller_command(
     *,
     interval_s: int = DEFAULT_INTERVAL_S,
     accounts_file: str | Path | None = None,
+    lease_file: str | Path = DEFAULT_LEASE_FILE,
+    state_dir: str | Path | None = None,
 ) -> list[str]:
-    """构造控制器命令；不添加任何关闭错峰/强推的参数。"""
+    """构造控制器命令；不添加任何关闭错峰/强推的参数。
+
+    显式传 ``--lease-file``/``--state-dir``：看门狗检查的租约/状态文件必须与
+    控制器读写的是同一份，否则自定义路径下看门狗会盯错文件（verify5-F）。
+    """
     del root  # cwd 由 spawn 设置；保留参数便于调用方对称
     py = sys.executable or "python3"
     cmd = [py, "-u", "-m", "harness", "kaggle-lease"]
     if accounts_file:
         cmd.extend(["--config", str(Path(accounts_file).expanduser())])
+    cmd.extend(["--lease-file", str(Path(lease_file).expanduser())])
+    state_path = Path(state_dir).expanduser() if state_dir else _default_state_dir()
+    cmd.extend(["--state-dir", str(state_path)])
     cmd.extend(["run", "--interval", str(int(interval_s))])
     return cmd
 
@@ -459,6 +468,8 @@ def run_once(
         root_path,
         interval_s=interval_s,
         accounts_file=accounts_file,
+        lease_file=lease_path,
+        state_dir=state_dir_path,
     )
     child_env = dict(os.environ if env is None else env)
     spawn_fn = spawn or _spawn_controller

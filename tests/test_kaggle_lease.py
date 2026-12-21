@@ -1674,6 +1674,19 @@ def test_marker_enables_slot_two_placeholder(tmp_path, monkeypatch):
     assert {int(row["slot"]) for row in ctrl.store.all()} == {0, 1}
 
 
+def test_ensure_pool_starts_first_lease_despite_pending_successor_backoff(tmp_path):
+    """0→1：pending successor 的 successor_next_at 在未来时不得挡住首台补池。"""
+    ctrl, api, _ = make_ctrl(tmp_path)
+    rec = active_lease(ctrl)
+    ctrl._retire(rec, "session_max", T0 + 30, lost=True)
+    rec = ctrl.store.get(rec["id"])
+    assert rec["successor_needed"] is True
+    rec["successor_next_at"] = int(T0 + 3600)
+    ctrl.store.upsert(rec)
+    assert ctrl._live_count(ctrl.accounts[0], ctrl.store.all()) == 0
+    assert ctrl._ensure_pool(T0 + 60) == 1, "0→1 不能被 successor 退避挡住"
+
+
 def test_nonce_dataset_slug_is_unique_and_secret_free():
     first = kl.nonce_dataset_slug(0, T0)
     second = kl.nonce_dataset_slug(0, T0 + 0.001)

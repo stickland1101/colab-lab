@@ -68,10 +68,13 @@ def test_missing_controller_with_stale_lease_alerts_and_launches(tmp_path):
     assert len(calls["spawn"]) == 1
     spawned = calls["spawn"][0]
     assert Path(spawned["cmd"][0]).name.startswith("python")
-    # 精确命令形态：python -u -m harness kaggle-lease run --interval 60
-    assert spawned["cmd"][1:4] == ["-u", "-m", "harness"]
-    assert spawned["cmd"][4:7] == ["kaggle-lease", "run", "--interval"]
-    assert spawned["cmd"][7] == "60"
+    # 精确命令形态：python -u -m harness kaggle-lease \
+    #   --lease-file <看门狗同一份> --state-dir <同一目录> run --interval 60
+    cmd = spawned["cmd"]
+    assert cmd[1:5] == ["-u", "-m", "harness", "kaggle-lease"]
+    assert cmd[-3:] == ["run", "--interval", "60"]
+    assert cmd[cmd.index("--lease-file") + 1] == str(lease)
+    assert cmd[cmd.index("--state-dir") + 1] == str(tmp_path / "state")
     assert Path(spawned["cwd"]).resolve() == ROOT.resolve()
     alert = "\n".join(result["alerts"])
     assert "ALERT" in alert
