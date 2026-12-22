@@ -4,13 +4,13 @@
 - 结算 marker：`COLAB-BETA-PROMOTE-CHECK-DONE`
 - 性质：**纯只读核验 + 报告分支**。未改代码，未合 `main`/`beta`，未删任何分支，未部署；只推本支。
 - 待核 beta 头：`d6f88f8ef63c7cc921dcaa2fe63f6af290274d67`
-- 当前状态：**CHECKPOINT-3**（整树 pytest 已运行约 92%，尚未收尾；最终提交补全整树结果与 marker）。
+- 当前状态：**CHECKPOINT-4**（第二次迁移后在新执行端 `b3c21dcf8a4d` 重建隔离 clone 并重跑整树 pytest；最终提交补全整树结果与 marker）。
 
 ## 0. Gate0（正面核验）
 
 | 检查 | 实测 | 结果 |
 |---|---|---|
-| hostname 非控制面 `hcss-ecs-47d5` | 初始执行端 `b8ae46af1eab`；迁移后执行端 `d3c1945ee9ca`（12-hex 不单独作为沙箱证明） | PASS |
+| hostname 非控制面 `hcss-ecs-47d5` | 初始执行端 `b8ae46af1eab`；迁移后执行端 `d3c1945ee9ca`；再迁移后执行端 `b3c21dcf8a4d`（均非控制面；12-hex 不单独作为沙箱证明） | PASS |
 | `/work` 存在且目标仓为 git 仓 | `/work/colab-lab` 存在，`git rev-parse --is-inside-work-tree` = `true` | PASS |
 | remote 经 `insteadOf` 指向 broker | 全局 rewrite：GitHub HTTPS/SSH、CNB HTTPS/SSH → `https://code.stickland.top/v1/cred/v1/git/git/...`；`origin` = `https://code.stickland.top/v1/cred/v1/git/git/github/stickland1101/colab-lab.git`；无匿名直连 `github.com` | PASS |
 | 磁盘充足 | `/work` 与 `/tmp` 同 overlay 108G，可用约 104G | PASS |
@@ -108,7 +108,7 @@ $ TMPDIR=/tmp/colab-promote-check-20261222/tmp PYTHONPYCACHEPREFIX=/tmp/colab-pr
   PYTHONPATH=.:harness python3 -m pytest -q -p no:cacheprovider --durations=20 -rf tests
 ```
 
-本执行端开始时间 `2026-12-22T09:20:53Z`（此前在旧执行端 09:01:31Z 启动的同套件因会话迁移随旧容器丢失，不算完成；当前以本执行端结果为准）。最终结果在结算提交补全，不提前写成 PASS。
+当前执行端 `b3c21dcf8a4d` 开始时间 `2026-12-22T10:09:57Z`。历史：旧执行端 09:01:31Z 启动的套件与迁移后执行端 `d3c1945ee9ca` 09:20:53Z 启动的套件（10:04Z 已到约 92%）均因会话迁移/容器丢失而中断，**不把中断前的 partial 结果当完成**；最终以当前执行端整树结果为准，在结算提交补全，不提前写成 PASS。
 
 ### 3.5 Shadow 出口
 
@@ -129,7 +129,8 @@ $ TMPDIR=/tmp/colab-promote-check-20261222/tmp PYTHONPYCACHEPREFIX=/tmp/colab-pr
 ## 5. 新问题与观察
 
 - 当前 `main` 已通过 PR #17 合入 `beta@d6f88f8`（merge 结构 `b553320`），因此任务指定的 `beta@d6f88f8` 相对当前 main **独有 0**、不可再 FF；PR 材料应按“已包含/no-op、无冲突”口径处理，不应重复合或强推。
-- 新问题（环境/流程）：会话中途网关错误迁移至新执行端 `d3c1945ee9ca`，旧执行端 `/work/colab-promote-check-20261222` 与 `/tmp/colab-promote-check-20261222` 丢失；已从远端已推 checkpoint 分支 `fix/colab-beta-promote-check-20261222@7a97e25` 重建隔离 clone，并在新执行端重跑 3 条真冒烟（rc=0）与 entrypoint（rc=0/HTTP 200）。迁移后重跑定向 pytest 在 180s 超时（宿主 load≈8，进度到 52%，非断言失败），改由正在运行的整树 pytest 覆盖并以其最终结果为准。
+- 新问题（环境/流程）：会话中途两次网关错误迁移（执行端 `b8ae46af1eab` → `d3c1945ee9ca` → `b3c21dcf8a4d`），每次 `/work/colab-promote-check-20261222` 与 `/tmp/colab-promote-check-20261222` 均随旧容器丢失；第二次迁移时上一整树 pytest 已到约 92% 但仍被中断。已两次从远端已推 checkpoint 分支重建隔离 clone（当前 `677934d`），并在当前执行端重跑 3 条真冒烟（rc=0）与 entrypoint（rc=0/HTTP 200）；整树 pytest 已于 10:09:57Z 在当前执行端重新启动。迁移后曾在负载≈8 时重跑定向 pytest 180s 超时（进度 52%，非断言失败），不以此冒充通过，改由整树覆盖。
+- 新问题（broker 瞬断）：10:00Z 推送 checkpoint-3 (`677934d`) 时客户端报 HTTP 520/522，但随后 `ls-remote` 自核远端已含 `677934d`（提交实际落地，无强推、历史未改）。
 - 新问题（共享工作区观察）：`/work/colab-lab` 当前为 `fix/merge-colab-batch-20261222-1403` 且有未提交 `.lane-1403-results.tsv`，本 lane 全程未触碰；与 7852 merge-colab 的登记面重叠风险仅限共享 broker remote，无本地写冲突。
 - 既有环境基线债务（整树 pytest 预期仍有历史环境失败）待 §3.4 完成后如实登记；不把既有失败洗成全绿。
 - 生产部署/canary 状态本执行端不可见 → **UNKNOWN**，不按 PASS。
@@ -152,4 +153,4 @@ PLAN 欠账：
 2. 整树既有环境基线失败（如 `mcp_server_colab_exec` 缺失、HOME/路径断言等）待整树跑完登记并保留为长期欠账。
 3. 7852 merge-colab 核内部元数据本执行端不可见（UNKNOWN）；若需严格登记面互查，需由主会话提供其报告/分支清单后补核。
 
-CHECKPOINT-3-20261222（09:59Z 整树 pytest 约 92%；最终提交补全整树结果与 `COLAB-BETA-PROMOTE-CHECK-DONE`）
+CHECKPOINT-4-20261222（第二次迁移后当前执行端整树 pytest 进行中；最终提交补全整树结果与 `COLAB-BETA-PROMOTE-CHECK-DONE`）
