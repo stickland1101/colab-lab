@@ -4,7 +4,7 @@
 - 结算 marker：`COLAB-BETA-PROMOTE-CHECK-DONE`
 - 性质：**纯只读核验 + 报告分支**。未改代码，未合 `main`/`beta`，未删任何分支，未部署；只推本支。
 - 待核 beta 头：`d6f88f8ef63c7cc921dcaa2fe63f6af290274d67`
-- 当前状态：**CHECKPOINT-6**（第三次迁移后在新执行端 `01792fca2a27` 将 2496 条整树测试按文件拆为 4 个 chunk 依次真跑；chunk1 已完成、chunk2 运行中；最终提交补全整树结果与 marker）。
+- 当前状态：**CHECKPOINT-7**（整树测试按文件拆为 4 chunk 顺序真跑；chunk1 rc=1、chunk2 rc=0，chunk3 运行中；最终提交补全整树结果与 marker）。
 
 ## 0. Gate0（正面核验）
 
@@ -108,8 +108,8 @@ ROOT_HTTP=200
 | chunk | tests | 命令（`TMPDIR=... PYTHONPYCACHEPREFIX=... PYTHONPATH=.:harness`） | rc / 结果 |
 |---|---|---|---|
 | chunk1 | 631 | `python3 -m pytest -q -p no:cacheprovider --durations=10 -rf $(cat chunk1.files)`（文件清单存于该执行端 `/tmp/colab-promote-check-20261222/chunk1.files`，为 137 文件顺序前 47 个） | `rc=1`；`11 failed, 619 passed, 1 skipped in 466.07s (0:07:46)` |
-| chunk2 | 625 | 同上，清单 `chunk2.files`（29 files） | 运行中（started `2026-12-22T11:28:03Z`） |
-| chunk3 | 800 | 同上，清单 `chunk3.files`（36 files） | 待跑 |
+| chunk2 | 625 | 同上，清单 `chunk2.files`（29 files） | `rc=0`；`625 passed, 2 warnings, 45 subtests passed in 457.21s (0:07:37)` |
+| chunk3 | 800 | 同上，清单 `chunk3.files`（36 files） | 运行中（started `2026-12-22T11:37:27Z`） |
 | chunk4 | 440 | 同上，清单 `chunk4.files`（25 files） | 待跑 |
 
 chunk1 失败清单（**既有环境基线失败**，非本 lane 改动；详见 §5）：
@@ -160,4 +160,4 @@ PLAN 欠账：
 2. 整树既有环境基线失败（如 `mcp_server_colab_exec` 缺失、HOME/路径断言等）待整树跑完登记并保留为长期欠账。
 3. 7852 merge-colab 核内部元数据本执行端不可见（UNKNOWN）；若需严格登记面互查，需由主会话提供其报告/分支清单后补核。
 
-CHECKPOINT-6-20261222（chunk1 rc=1/11 failed 619 passed 1 skipped 已记录；chunk2 运行中；最终提交补全四块整树结果与 `COLAB-BETA-PROMOTE-CHECK-DONE`）
+CHECKPOINT-7-20261222（chunk1 rc=1、chunk2 rc=0 已记录；chunk3 运行中；最终提交补全四块整树结果与 `COLAB-BETA-PROMOTE-CHECK-DONE`）
