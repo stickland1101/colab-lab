@@ -4,18 +4,18 @@
 - 结算 marker：`COLAB-BETA-PROMOTE-CHECK-DONE`
 - 性质：**纯只读核验 + 报告分支**。未改代码，未合 `main`/`beta`，未删任何分支，未部署；只推本支。
 - 待核 beta 头：`d6f88f8ef63c7cc921dcaa2fe63f6af290274d67`
-- 当前状态：**CHECKPOINT**（整树 pytest 后台运行中；最终提交补全整树结果与 marker）。
+- 当前状态：**CHECKPOINT-2**（会话迁移后在新执行端重建隔离 clone；整树 pytest 后台运行中；最终提交补全整树结果与 marker）。
 
 ## 0. Gate0（正面核验）
 
 | 检查 | 实测 | 结果 |
 |---|---|---|
-| hostname 非控制面 `hcss-ecs-47d5` | `b8ae46af1eab`（12-hex 不单独作为沙箱证明） | PASS |
+| hostname 非控制面 `hcss-ecs-47d5` | 初始执行端 `b8ae46af1eab`；迁移后执行端 `d3c1945ee9ca`（12-hex 不单独作为沙箱证明） | PASS |
 | `/work` 存在且目标仓为 git 仓 | `/work/colab-lab` 存在，`git rev-parse --is-inside-work-tree` = `true` | PASS |
 | remote 经 `insteadOf` 指向 broker | 全局 rewrite：GitHub HTTPS/SSH、CNB HTTPS/SSH → `https://code.stickland.top/v1/cred/v1/git/git/...`；`origin` = `https://code.stickland.top/v1/cred/v1/git/git/github/stickland1101/colab-lab.git`；无匿名直连 `github.com` | PASS |
 | 磁盘充足 | `/work` 与 `/tmp` 同 overlay 108G，可用约 104G | PASS |
 | 凭据 | 全程 capability broker；报告/日志/提交不含任何凭据值 | PASS |
-| 隔离 | 独立全量 clone `/work/colab-promote-check-20261222`（未用共享浅克隆）；`wt-beta` detached at `origin/beta=d6f88f8`，`wt-report` 本支基于 `origin/main=b553320` | PASS |
+| 隔离 | 独立全量 clone `/work/colab-promote-check-20261222`（未用共享浅克隆；共享 `/work/colab-lab` 当时处于在飞 merge-colab 分支且有未提交 `.lane-1403-results.tsv`，本 lane 未触碰）；`wt-beta` detached at `origin/beta=d6f88f8`，`wt-report` 本支从已推 checkpoint `7a97e25` 重建 | PASS |
 
 未使用 `--no-filter`/`--unshallow`/`--find-object`，未做批量 blob 比对；仅按需读取报告小段与运行验收命令。
 
@@ -101,14 +101,14 @@ ROOT_HTTP=200
 
 ### 3.4 整树门（全量 pytest）
 
-**进行中（CHECKPOINT）**：已后台启动
+**进行中（CHECKPOINT-2）**：迁移后在重建的隔离 `wt-beta@d6f88f8` 后台启动
 
 ```text
 $ TMPDIR=/tmp/colab-promote-check-20261222/tmp PYTHONPYCACHEPREFIX=/tmp/colab-promote-check-20261222/pycache \
   PYTHONPATH=.:harness python3 -m pytest -q -p no:cacheprovider --durations=20 -rf tests
 ```
 
-开始时间 `2026-12-22T09:01:31Z`；最终结果在结算提交补全，不提前写成 PASS。
+本执行端开始时间 `2026-12-22T09:20:53Z`（此前在旧执行端 09:01:31Z 启动的同套件因会话迁移随旧容器丢失，不算完成；当前以本执行端结果为准）。最终结果在结算提交补全，不提前写成 PASS。
 
 ### 3.5 Shadow 出口
 
@@ -122,13 +122,15 @@ $ TMPDIR=/tmp/colab-promote-check-20261222/tmp PYTHONPYCACHEPREFIX=/tmp/colab-pr
 | 报告文件 | `reports/colab-beta-promote-check-20261222.md`（本文件） | 新增，仅本支提交 |
 | 结算 marker | `COLAB-BETA-PROMOTE-CHECK-DONE` | 最终结算提交末尾单独一行 |
 | 推送分支 | `fix/colab-beta-promote-check-20261222`（基于 `origin/main=b553320` + 本报告） | 只推本支；不推 `main`/`beta`，不删支 |
-| 冲突面（与 7852 merge-colab 核） | 7852 的元数据未在仓库 refs/报告中出现（不可直读其内部态，标 **UNKNOWN**）；按同类 merge-colab 核共用资源逐项比对：本 lane 只读 `beta@d6f88f8`/`main@b553320`、只新增独立报告文件、只推独立报告支，不写 `beta`/`main`、不删支、不改代码、不写共享 `/work/colab-lab`；文件面与分支面无重叠。若 7852 同期只动 merge-colab 分支/报告，唯一共享面为 broker remote 与远端只读头，无写冲突 | **无代码冲突面；7852 具体内部态 UNKNOWN，不冒充已核对** |
+| 冲突面（与 7852 merge-colab 核） | 7852 的元数据未在仓库 refs/报告中出现（不可直读其内部态，标 **UNKNOWN**）；据当前可见在飞面，共享 `/work/colab-lab` 正处于 `fix/merge-colab-batch-20261222-1403` 且有未提交 `.lane-1403-results.tsv`（merge-colab 工作区）；本 lane 只读 `beta@d6f88f8`/`main@b553320`、只新增独立报告文件、只推独立报告支，不写 `beta`/`main`、不删支、不改代码、不写共享 `/work/colab-lab`；文件面与分支面无重叠。唯一共享面为 broker remote/只读远端头，无写冲突 | **无代码/工作区冲突面；7852 具体内部态 UNKNOWN，不冒充已核对** |
 | shadow | 无新增/修改 shadow 分支或开关；既有 shadow 出口仍为 `mode=shadow, consumed=false` | **shadow 无** |
 | 远端受保护分支 | `main`、`beta`、备份支等 | 未改、未删；推送后再次 `ls-remote` 自核头未变 |
 
 ## 5. 新问题与观察
 
 - 当前 `main` 已通过 PR #17 合入 `beta@d6f88f8`（merge 结构 `b553320`），因此任务指定的 `beta@d6f88f8` 相对当前 main **独有 0**、不可再 FF；PR 材料应按“已包含/no-op、无冲突”口径处理，不应重复合或强推。
+- 新问题（环境/流程）：会话中途网关错误迁移至新执行端 `d3c1945ee9ca`，旧执行端 `/work/colab-promote-check-20261222` 与 `/tmp/colab-promote-check-20261222` 丢失；已从远端已推 checkpoint 分支 `fix/colab-beta-promote-check-20261222@7a97e25` 重建隔离 clone，并在新执行端重跑 3 条真冒烟（rc=0）与 entrypoint（rc=0/HTTP 200）。迁移后重跑定向 pytest 在 180s 超时（宿主 load≈8，进度到 52%，非断言失败），改由正在运行的整树 pytest 覆盖并以其最终结果为准。
+- 新问题（共享工作区观察）：`/work/colab-lab` 当前为 `fix/merge-colab-batch-20261222-1403` 且有未提交 `.lane-1403-results.tsv`，本 lane 全程未触碰；与 7852 merge-colab 的登记面重叠风险仅限共享 broker remote，无本地写冲突。
 - 既有环境基线债务（整树 pytest 预期仍有历史环境失败）待 §3.4 完成后如实登记；不把既有失败洗成全绿。
 - 生产部署/canary 状态本执行端不可见 → **UNKNOWN**，不按 PASS。
 
@@ -138,7 +140,7 @@ $ TMPDIR=/tmp/colab-promote-check-20261222/tmp PYTHONPYCACHEPREFIX=/tmp/colab-pr
 |---|---|---|---|
 | `/work/colab-lab` | Gate0 目标 git 仓 | 缺失/控制面主机即 BLOCKED（lane_notify blocked + 零写停） | 存在，PASS |
 | broker remote + `insteadOf` | clone/fetch/推送本支 | 缺失先补 GitHub→broker rewrite 后隔离 clone 验证；仍不通则 blocked 零写停 | 正常 |
-| `/work/colab-promote-check-20261222` | 隔离全量 clone + worktrees | 缺失可重建；不写共享浅克隆 | 已建 |
+| `/work/colab-promote-check-20261222` | 隔离全量 clone + worktrees | 缺失/迁移丢失时从远端分支重建（本次已重建）；不写共享仓 | 已重建 |
 | `wt-beta` / `wt-report` | beta 只读验收树 / 报告支 | 可分别从 `origin/beta`、`origin/main` 重建 | 已建 |
 | `/tmp/colab-promote-check-20261222` | 测试临时目录/输出日志/隔离 HOME | 缺失则 mkdir；不碰生产状态 | 已建 |
 | `/app` 临时链接 | 让 `docker/entrypoint.sh` 真起 | 已存在则不覆盖；跑完删除 | 已创建并删除 |
@@ -150,4 +152,4 @@ PLAN 欠账：
 2. 整树既有环境基线失败（如 `mcp_server_colab_exec` 缺失、HOME/路径断言等）待整树跑完登记并保留为长期欠账。
 3. 7852 merge-colab 核内部元数据本执行端不可见（UNKNOWN）；若需严格登记面互查，需由主会话提供其报告/分支清单后补核。
 
-CHECKPOINT-20261222（最终提交补全整树结果与 `COLAB-BETA-PROMOTE-CHECK-DONE`）
+CHECKPOINT-2-20261222（最终提交补全整树结果与 `COLAB-BETA-PROMOTE-CHECK-DONE`）
