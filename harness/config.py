@@ -146,6 +146,27 @@ SETTINGS: list[tuple[str, str, str, str, str]] = [
         "运行时 executor.yaml 路径（空=配置目录优先，再回退镜像 /app/executor.yaml）",
         "admin_app, executor_lease",
     ),
+    (
+        "COLAB_LAB_KAGGLE_MAX_STARTS_PER_DAY",
+        "int",
+        "0",
+        "Kaggle 每账号每日启动上限（0=不限制，由短线熔断器保护）",
+        "kaggle_lease",
+    ),
+    (
+        "COLAB_LAB_SUPPLY_STATE_FILE",
+        "path",
+        "",
+        "补货策略/熔断状态文件（空=状态目录 supply-state.json）",
+        "supply_policy",
+    ),
+    (
+        "COLAB_LAB_SUPPLY_SHADOW_FILE",
+        "path",
+        "",
+        "补货 shadow 决策日志（空=状态目录 supply-shadow.jsonl）",
+        "supply_policy",
+    ),
 ]
 
 DEFAULT_CONFIG_DIR = Path.home() / ".config" / "colab-lab"
@@ -329,3 +350,18 @@ def execute_heartbeat_interval_s() -> float:
 def execute_heartbeat_timeout_s() -> int:
     """心跳 cell 的 execute_code 超时（秒）：kernel 忙时排队超过即放弃本轮。"""
     return env_int("COLAB_LEASE_EXECUTE_HEARTBEAT_TIMEOUT_S", 60, min=5)
+
+
+def kaggle_max_starts_per_day() -> int:
+    """Kaggle 每账号每日启动上限；0=不限制（默认），由短线熔断器接管。"""
+    return env_int("COLAB_LAB_KAGGLE_MAX_STARTS_PER_DAY", 0, min=0)
+
+
+def supply_state_file() -> Path | None:
+    raw = env_str("COLAB_LAB_SUPPLY_STATE_FILE")
+    return Path(raw).expanduser() if raw else None
+
+
+def supply_shadow_file() -> Path | None:
+    raw = env_str("COLAB_LAB_SUPPLY_SHADOW_FILE")
+    return Path(raw).expanduser() if raw else None

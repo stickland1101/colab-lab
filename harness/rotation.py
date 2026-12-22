@@ -1184,7 +1184,8 @@ def budget_exhausted_reason(
     调这一个函数，保证“池补位 / warm / active 接班”三条路径口径一致：
     starts_24h 打顶，或剩余 24h/7d 可服务时长扣掉 lead 后不够 min_window_s。
     """
-    if usage.starts_24h >= budget.max_starts_24h:
+    starts_cap = int(budget.max_starts_24h or 0)
+    if starts_cap > 0 and usage.starts_24h >= starts_cap:
         return "预算不足：24h 启动次数已达上限"
     remain_24h = (budget.max_hours_24h - usage.hours_24h) * 3600.0
     remain_7d = (budget.max_hours_7d - usage.hours_7d) * 3600.0
@@ -1297,7 +1298,8 @@ def _eligibility(
         )
     if acc.last_used is not None and now - acc.last_used < cfg.min_interval_s:
         return False, f"刚用过：距上次 {int(now - acc.last_used)} 秒"
-    if acc.usage.starts_24h >= acc.budget.max_starts_24h:
+    starts_cap = int(acc.budget.max_starts_24h or 0)
+    if starts_cap > 0 and acc.usage.starts_24h >= starts_cap:
         return False, "预算不足：24h 启动次数已达上限"
     if budget_exhausted_reason(acc.usage, acc.budget, cfg) is not None:
         # 24h/7d 可服务时长不够：本 tick 不要创建（执行层还会再卡一次）。

@@ -17,7 +17,9 @@
   代码、不写 ``kernel-metadata.json``、不写 dataset、不进日志与租约文件。
 * relay token 完全不经过本控制器：bootstrap 凭 nonce 向控制面领取，只进 ``bridge
   serve`` 子进程环境。
-* starts 预算按账号、按 UTC 日计数（默认 ≤10/天），状态文件跨重启持久。
+* starts 预算按账号、按 UTC 日计数；默认无上限（0=不限制），由复用
+  ``supply_policy.record_death`` 的短线熔断器（120→600→1800→7200s）保护，
+  状态文件跨重启持久。
 
 用法::
 
@@ -201,7 +203,10 @@ DATASET_CLAIM_FILE = "bridge-claim.json"
 #: 立即删除；控制器重启丢失内存 nonce 或 claim 始终未消费时，至少保留 2700s（> bootstrap
 #: 1800s 等待上限 + 余量），避免在挂载/领取完成前把 dataset 删掉（2026-12-07 竞态修复）。
 DEFAULT_NONCE_DATASET_DELETE_GRACE_S = 2700
-DEFAULT_MAX_STARTS_PER_DAY = 10
+#: 每账号每日 starts 上限；0=不限制（默认），由短线熔断器接管。
+DEFAULT_MAX_STARTS_PER_DAY = 0
+#: 0=不限制时 balance/remaining 的展示哨兵（远大于任何真实配额）。
+UNLIMITED_STARTS_REMAINING = 1_000_000_000
 #: Kaggle kernel 单个 batch 会话硬上限（秒）。
 KAGGLE_MAX_TIMEOUT_S = 12 * 3600
 
@@ -661,9 +666,8 @@ def _account_from_doc(row: Any, default_starts: int) -> KaggleAccount | None:
     slug = str(row.get("slug") or "").strip().lower()
     if not _SLUG_RE.match(slug):
         return None
-    starts = _as_int(row.get("max_starts_per_day"), default_starts)
-    if starts <= 0:
-        starts = default_starts
+    # 0 = 不限制（不再回落成默认 10）；缺失时继承文件顶层上限。
+    starts = max(0, _as_int(row.get("max_starts_per_day"), default_starts))
     return KaggleAccount(
         slug=slug,
         username=str(row.get("username") or slug),
@@ -683,7 +687,9 @@ def load_accounts(path: str | Path = DEFAULT_ACCOUNTS_FILE) -> list[KaggleAccoun
         return []
     if not isinstance(doc, dict):
         return []
-    default_starts = _as_int(doc.get("max_starts_per_day"), DEFAULT_MAX_STARTS_PER_DAY)
+    env_default = config.kaggle_max_starts_per_day()
+    raw_default = doc.get("max_starts_per_day")
+    default_starts = max(0, _as_int(raw_default, env_default)) if raw_default is not None else env_default
     rows = doc.get("accounts")
     if not isinstance(rows, list):
         return []
@@ -725,6 +731,7 @@ _LEASE_CONFIG_KEYS = frozenset(
         "stagger_desync",
         "stagger_desync_window_s",
         "stagger_expiry_override",
+        "max_starts_per_day",
     }
 )
 
@@ -808,6 +815,11 @@ def apply_lease_config_overrides(
         )
     if "stagger_expiry_override" in overrides:
         changes["stagger_expiry_override"] = bool(overrides["stagger_expiry_override"])
+    if "max_starts_per_day" in overrides:
+        changes["max_starts_per_day"] = max(
+            0,
+            _as_int(overrides["max_starts_per_day"], DEFAULT_MAX_STARTS_PER_DAY),
+        )
     return replace(cfg, **changes) if changes else cfg
 
 
@@ -842,6 +854,15 @@ def load_lease_config(
     env_cold_batch = _env_flag_opt("KAGGLE_STAGGER_COLD_START_BATCH")
     env_desync = _env_flag_opt("KAGGLE_STAGGER_DESYNC")
     env_expiry_override = _env_flag_opt("KAGGLE_STAGGER_EXPIRY_OVERRIDE")
+    env_starts = os.environ.get("COLAB_LAB_KAGGLE_MAX_STARTS_PER_DAY")
+    if env_starts not in (None, ""):
+        changes["max_starts_per_day"] = config.kaggle_max_starts_per_day()
+    else:
+        legacy_starts = str(os.environ.get("KAGGLE_MAX_STARTS_PER_DAY") or "").strip()
+        if legacy_starts:
+            changes["max_starts_per_day"] = max(
+                0, _as_int(legacy_starts, DEFAULT_MAX_STARTS_PER_DAY)
+            )
     env_queue_est = str(os.environ.get("KAGGLE_STAGGER_QUEUE_EST_S") or "").strip()
     env_min_gap = str(os.environ.get("KAGGLE_STAGGER_MIN_PUSH_GAP_S") or "").strip()
     env_horizon = str(os.environ.get("KAGGLE_SUCCESSOR_LEAD_ALERT_HORIZON_S") or "").strip()
@@ -1256,14 +1277,16 @@ class StartBudget:
 
     def remaining(self, slug: str, now: float, limit: int | None = None) -> int:
         cap = self.default_limit if limit is None else int(limit)
+        if cap <= 0:
+            return UNLIMITED_STARTS_REMAINING
         return max(0, cap - self.used(slug, now))
 
     def consume(self, slug: str, now: float, limit: int | None = None) -> bool:
-        """原子地占一个 starts 配额；预算耗尽返回 False。"""
+        """原子地占一个 starts 配额；预算耗尽返回 False（cap<=0 恒放行）。"""
         cap = self.default_limit if limit is None else int(limit)
         doc = self._today(now)
         used = _as_int(doc["accounts"].get(slug), 0)
-        if used >= cap:
+        if cap > 0 and used >= cap:
             return False
         doc["accounts"][slug] = used + 1
         self._save(doc)
@@ -1778,6 +1801,8 @@ class KaggleLeaseController:
         builder: KernelBuilder,
         session_count: Callable[[dict[str, Any]], int | None] | None = None,
         relay_health_probe: Callable[[dict[str, Any]], bool | None] | None = None,
+        supply_state: Any = None,
+        supply_state_path: str | Path | None = None,
         now: Callable[[], float] = time.time,
         sleep: Callable[[float], None] | None = None,
         monotonic: Callable[[], float] | None = None,
@@ -1809,6 +1834,104 @@ class KaggleLeaseController:
         # 内存中的 nonce 明文（按租约 id）：只在 push 成功后短暂持有，用于判断 claim
         # 是否已被消费；绝不写入租约文件/日志/快照，删除 dataset 后立即丢弃。
         self._pending_claims: dict[str, str] = {}
+        # 短线熔断状态（复用 supply_policy.SupplyState / record_death，跨重启持久）。
+        self._supply_state = supply_state
+        self._supply_state_path = (
+            Path(supply_state_path).expanduser() if supply_state_path else None
+        )
+        if self._supply_state is None:
+            try:
+                import supply_policy as sp
+
+                spath = self._supply_state_path or self._default_supply_state_path()
+                self._supply_state = sp.SupplyState.load(spath)
+                self._supply_state_path = spath
+            except Exception as exc:  # noqa: BLE001 — 熔断状态不可用不拖垮控制器
+                self._supply_state = None
+                _log(f"supply_state_load_failed err={type(exc).__name__}")
+
+    def _default_supply_state_path(self) -> Path:
+        """熔断状态与租约配置同目录：优先 state_dir，其次 state_file 的目录。"""
+        if self.cfg.state_dir:
+            return Path(self.cfg.state_dir).expanduser() / "supply-state.json"
+        state_file = str(getattr(self.cfg, "state_file", "") or "")
+        if state_file:
+            return Path(state_file).expanduser().parent / "supply-state.json"
+        try:
+            import supply_policy as sp
+
+            return sp.default_state_path()
+        except Exception:  # noqa: BLE001
+            return config.state_dir() / "supply-state.json"
+
+    def _starts_limit(self, account: KaggleAccount) -> int:
+        """账号日启动上限；0=不限制（默认），由熔断器保护。"""
+        return max(
+            0,
+            _as_int(
+                getattr(account, "max_starts_per_day", DEFAULT_MAX_STARTS_PER_DAY),
+                DEFAULT_MAX_STARTS_PER_DAY,
+            ),
+        )
+
+    def _circuit_block_reason(self, account: KaggleAccount, now: float) -> str:
+        """短线熔断是否阻断该账号；返回原因串或空串。"""
+        state = self._supply_state
+        if state is None:
+            return ""
+        try:
+            import rotation as rot
+            import supply_policy as sp
+
+            if not sp.circuit_open(state, "kaggle", account.slug, now):
+                return ""
+            entry = state.accounts.get(sp.acct_key("kaggle", account.slug)) or {}
+            # 同一 tick 内的整批死亡（例如 5 槽同批 kernel_error）必须允许
+            # 同批补齐 5 台；熔断从下一 tick 的创建请求起生效，避免空窗。
+            if float(entry.get("last_death_at") or 0.0) >= float(now):
+                return ""
+            failures = sp.short_lived_failures(state, "kaggle", account.slug)
+            limit = self._starts_limit(account)
+            # 不限制（0）没有日预算刹车，单次短命死亡即熔断；
+            # 显式有限上限保留单次 kernel_error 接班余量，连续 3 次才熔断。
+            required = 1 if limit <= 0 else int(rot.SHORT_LIVED_TRIP_COUNT)
+            if failures < required:
+                return ""
+            remain_s = sp.circuit_remaining_s(state, "kaggle", account.slug, now)
+            return f"circuit_open:{int(remain_s)}s:failures={failures}"
+        except Exception as exc:  # noqa: BLE001 — 熔断判定异常不阻断主流程
+            _log(f"circuit_check_failed err={type(exc).__name__}")
+            return ""
+
+    def _record_circuit_death(
+        self, rec: dict[str, Any], reason: str, now: float, *, lost: bool
+    ) -> None:
+        """把丢失/正常寿命结束记入短线熔断（复用 supply_policy.record_death）。"""
+        state = self._supply_state
+        if state is None:
+            return
+        if not lost and reason not in ("session_max", "drained", "lead_handover_drain"):
+            return
+        try:
+            import supply_policy as sp
+
+            started = _as_float(rec.get("started_at"))
+            if started <= 0:
+                started = _as_float(rec.get("activated_at"))
+            if started <= 0:
+                started = _as_float(rec.get("started"))
+            lifetime = max(0.0, float(now) - started) if started > 0 else None
+            sp.record_death(
+                state,
+                "kaggle",
+                str(rec.get("account") or ""),
+                lifetime,
+                now,
+            )
+            if self._supply_state_path is not None:
+                state.save(self._supply_state_path)
+        except Exception as exc:  # noqa: BLE001 — 熔断记账失败不阻断退休
+            _log(f"circuit_record_failed err={type(exc).__name__}")
 
     def _stagger_log(self, key: str, msg: str, now: float) -> None:
         """按 key 抑制的 stagger 日志（同键 30min 一条，避免 60s tick 刷屏）。"""
@@ -2037,7 +2160,21 @@ class KaggleLeaseController:
     def _start_lease(
         self, account: KaggleAccount, now: float, slot: int = 0, predecessor: dict[str, Any] | None = None
     ) -> dict[str, Any] | None:
-        limit = account.max_starts_per_day or self.cfg.max_starts_per_day
+        limit = self._starts_limit(account)
+        circuit_reason = self._circuit_block_reason(account, now)
+        if circuit_reason:
+            self._round_events.append(
+                {
+                    "account": account.slug,
+                    "action": "circuit_blocked",
+                    "reason": circuit_reason,
+                }
+            )
+            _log(
+                f"circuit_open account={account.slug} reason={circuit_reason} "
+                f"max_starts_per_day={limit}"
+            )
+            return None
         if not self.budget.consume(account.slug, now, limit):
             self._round_events.append({"account": account.slug, "action": "budget_blocked"})
             _log(f"budget_exhausted account={account.slug} day={utc_day(now)}")
@@ -2315,6 +2452,7 @@ class KaggleLeaseController:
             {"cause": reason, "lost": bool(lost)},
             ts=now,
         )
+        self._record_circuit_death(rec, reason, now, lost=lost)
 
     # —— nonce dataset 延迟删除 ——
 
@@ -2556,8 +2694,10 @@ class KaggleLeaseController:
                 self._holding(account, slot) is not None for slot in range(account.max_concurrent)
             ):
                 continue
-            limit = account.max_starts_per_day or self.cfg.max_starts_per_day
-            if self.budget.remaining(account.slug, now, limit) <= 0:
+            if self._circuit_block_reason(account, now):
+                continue
+            limit = self._starts_limit(account)
+            if limit > 0 and self.budget.remaining(account.slug, now, limit) <= 0:
                 continue
             return account
         return None
@@ -3529,13 +3669,19 @@ class KaggleLeaseController:
             if account is None or not account.enabled:
                 reason = "account_disabled"
             else:
-                if self._live_count(account, rows_now) >= max(1, account.max_concurrent):
+                if self._circuit_block_reason(account, now):
+                    reason = "circuit_open"
+                if not reason and self._live_count(account, rows_now) >= max(1, account.max_concurrent):
                     if self._can_lead_handover(account, rec, now, rows_now):
                         handover_needed = True
                     else:
                         reason = "at_max_concurrent"
-                limit = account.max_starts_per_day or self.cfg.max_starts_per_day
-                if not reason and self.budget.remaining(account.slug, now, limit) <= 0:
+                limit = self._starts_limit(account)
+                if (
+                    not reason
+                    and limit > 0
+                    and self.budget.remaining(account.slug, now, limit) <= 0
+                ):
                     reason = "budget_exhausted"
             if not reason and started >= MAX_LEAD_SUCCESSOR_PUSHES_PER_TICK:
                 reason = "push_rate_limited"
@@ -4095,8 +4241,14 @@ class KaggleLeaseController:
                 )
                 balance = None
                 try:
+                    limit = None
+                    accounts = getattr(self, "accounts", None)
+                    if accounts:
+                        acct = account_by_slug(accounts, account_slug)
+                        if acct is not None:
+                            limit = self._starts_limit(acct)
                     balance = {
-                        "amount": float(self.budget.remaining(account_slug, now)),
+                        "amount": float(self.budget.remaining(account_slug, now, limit)),
                         "currency": "starts",
                         "runway_h": None,
                     }
@@ -4211,7 +4363,8 @@ class KaggleLeaseController:
             pushed = [e for e in events if e.get("action") == "pushed"]
             failed = [e for e in events if e.get("action") == "push_failed"]
             budget_blocked = [e for e in events if e.get("action") == "budget_blocked"]
-            limit = account.max_starts_per_day or self.cfg.max_starts_per_day
+            circuit_blocked = [e for e in events if e.get("action") == "circuit_blocked"]
+            limit = self._starts_limit(account)
             remaining = self.budget.remaining(account.slug, now, limit)
             next_at = 0
             extra = ""
@@ -4232,7 +4385,11 @@ class KaggleLeaseController:
                     ),
                     default=0.0,
                 )
-                if budget_blocked or remaining <= 0:
+                circuit_reason = self._circuit_block_reason(account, now)
+                if circuit_blocked or circuit_reason:
+                    reason = "circuit_open"
+                    extra = f"circuit={circuit_reason or circuit_blocked[-1].get('reason') or 'open'}"
+                elif (limit > 0 and remaining <= 0) or budget_blocked:
                     reason = "budget_exhausted"
                     # 预算按 UTC 日重置：下一次可用时刻就是下一个 UTC 零点。
                     next_at = int((math.floor(now / 86400.0) + 1) * 86400)

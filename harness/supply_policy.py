@@ -79,24 +79,37 @@ def acct_key(provider: str, account: str | None) -> str:
 
 def default_state_dir() -> Path:
     try:
-        import config as _config  # 复用集中式状态目录，不新增 SETTINGS 项
+        import config as _config
 
         return Path(_config.state_dir())
     except Exception:  # pragma: no cover - 脱离包单独 import
         return Path.home() / ".local" / "state" / "colab-lab"
 
 
-def default_shadow_path() -> Path:
-    raw = os.environ.get("COLAB_SUPPLY_SHADOW_FILE")
+def _registered_path(legacy_env: str, accessor: str) -> Path | None:
+    raw = os.environ.get(legacy_env)
     if raw:
-        return Path(raw)
+        return Path(raw).expanduser()
+    try:
+        import config as _config
+
+        value = getattr(_config, accessor)()
+        return Path(value) if value else None
+    except Exception:  # pragma: no cover - 脱离包单独 import
+        return None
+
+
+def default_shadow_path() -> Path:
+    configured = _registered_path("COLAB_SUPPLY_SHADOW_FILE", "supply_shadow_file")
+    if configured is not None:
+        return configured
     return default_state_dir() / "supply-shadow.jsonl"
 
 
 def default_state_path() -> Path:
-    raw = os.environ.get("COLAB_SUPPLY_STATE_FILE")
-    if raw:
-        return Path(raw)
+    configured = _registered_path("COLAB_SUPPLY_STATE_FILE", "supply_state_file")
+    if configured is not None:
+        return configured
     return default_state_dir() / "supply-state.json"
 
 

@@ -271,7 +271,8 @@ def test_accounts_file_keeps_balsercamps_only_enabled():
     by_slug = {a.slug: a for a in accounts}
     assert by_slug["balsercamps"].enabled is True
     assert by_slug["cozzy1146"].enabled is False
-    assert by_slug["balsercamps"].max_starts_per_day == 10
+    # 2026-12-22：默认不限每日 starts（0=不限制），由短线熔断器保护。
+    assert by_slug["balsercamps"].max_starts_per_day == 0
     # 配置里只有路径，没有 token 值。
     text = (ROOT / "harness" / "kaggle-accounts.json").read_text()
     assert FAKE_KEY not in text
