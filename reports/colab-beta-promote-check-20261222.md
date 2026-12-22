@@ -4,7 +4,7 @@
 - 结算 marker：`COLAB-BETA-PROMOTE-CHECK-DONE`
 - 性质：**纯只读核验 + 报告分支**。未改代码，未合 `main`/`beta`，未删任何分支，未部署；只推本支。
 - 待核 beta 头：`d6f88f8ef63c7cc921dcaa2fe63f6af290274d67`
-- 当前状态：**CHECKPOINT-2**（会话迁移后在新执行端重建隔离 clone；整树 pytest 后台运行中；最终提交补全整树结果与 marker）。
+- 当前状态：**CHECKPOINT-3**（整树 pytest 已运行约 92%，尚未收尾；最终提交补全整树结果与 marker）。
 
 ## 0. Gate0（正面核验）
 
@@ -152,4 +152,4 @@ PLAN 欠账：
 2. 整树既有环境基线失败（如 `mcp_server_colab_exec` 缺失、HOME/路径断言等）待整树跑完登记并保留为长期欠账。
 3. 7852 merge-colab 核内部元数据本执行端不可见（UNKNOWN）；若需严格登记面互查，需由主会话提供其报告/分支清单后补核。
 
-CHECKPOINT-2-20261222（最终提交补全整树结果与 `COLAB-BETA-PROMOTE-CHECK-DONE`）
+CHECKPOINT-3-20261222（09:59Z 整树 pytest 约 92%；最终提交补全整树结果与 `COLAB-BETA-PROMOTE-CHECK-DONE`）
