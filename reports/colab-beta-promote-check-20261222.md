@@ -4,7 +4,7 @@
 - 结算 marker：`COLAB-BETA-PROMOTE-CHECK-DONE`
 - 性质：**纯只读核验 + 报告分支**。未改代码，未合 `main`/`beta`，未删任何分支，未部署；只推本支。
 - 待核 beta 头：`d6f88f8ef63c7cc921dcaa2fe63f6af290274d67`
-- 当前状态：**CHECKPOINT-7**（整树测试按文件拆为 4 chunk 顺序真跑；chunk1 rc=1、chunk2 rc=0，chunk3 运行中；最终提交补全整树结果与 marker）。
+- 当前状态：**CHECKPOINT-8**（整树测试按文件拆为 4 chunk 顺序真跑；chunk1 rc=1、chunk2 rc=0、chunk3 rc=1，chunk4 运行中；最终提交补全整树结果与 marker）。
 
 ## 0. Gate0（正面核验）
 
@@ -109,11 +109,14 @@ ROOT_HTTP=200
 |---|---|---|---|
 | chunk1 | 631 | `python3 -m pytest -q -p no:cacheprovider --durations=10 -rf $(cat chunk1.files)`（文件清单存于该执行端 `/tmp/colab-promote-check-20261222/chunk1.files`，为 137 文件顺序前 47 个） | `rc=1`；`11 failed, 619 passed, 1 skipped in 466.07s (0:07:46)` |
 | chunk2 | 625 | 同上，清单 `chunk2.files`（29 files） | `rc=0`；`625 passed, 2 warnings, 45 subtests passed in 457.21s (0:07:37)` |
-| chunk3 | 800 | 同上，清单 `chunk3.files`（36 files） | 运行中（started `2026-12-22T11:37:27Z`） |
-| chunk4 | 440 | 同上，清单 `chunk4.files`（25 files） | 待跑 |
+| chunk3 | 800 | 同上，清单 `chunk3.files`（36 files） | `rc=1`；`10 failed, 782 passed, 8 skipped, 2 warnings, 23 subtests passed in 1178.35s (0:19:38)` |
+| chunk4 | 440 | 同上，清单 `chunk4.files`（25 files） | 运行中（started `2026-12-22T11:58:46Z`） |
 
 chunk1 失败清单（**既有环境基线失败**，非本 lane 改动；详见 §5）：
 `test_account_prep.py::AccountPrepDryRunTest::test_proxy_coverage_gap_reported`；`test_colab_auth.py::GetCredentialsTest::{test_expired_creds_refresh_and_store,test_expired_without_refresh_token,test_get_account_token_no_token,test_get_account_token_refreshes,test_get_account_token_valid,test_install_patches_both_modules,test_valid_creds_no_refresh}`；`test_config.py::NamedAccessorsTest::test_defaults_with_clean_env`；`test_env_report.py::CollectHostTest::{test_keys_present,test_runtime_quirks_keys}`。
+
+chunk3 失败清单（同为既有环境基线失败）：
+`test_login_finish.py::MainArgsTest::{test_empty_arg_returns_2,test_no_args_returns_2,test_url_without_code_returns_2}`；`test_login_start.py::PkceTest::{test_charset_and_length,test_pair_consistent,test_random_each_time,test_redirect_uri}`；`test_okx_sweep_lifecycle_20261211.py::test_lane_instructions_and_docs_force_clone_lane`；`test_remote_runner.py::RunCodeTest::{test_execute_failure_still_releases,test_success_releases}`。
 
 历史：执行端 `b8ae46af1eab` 09:01Z、`d3c1945ee9ca` 09:20Z（10:04Z 约 92%）、`b3c21dcf8a4d` 10:09Z（11:11Z 前约 75%）启动的整树运行均因容器迁移中断，**不把中断前 partial 当完成**；最终合并四块结果在结算提交给出总判定，不提前写成 PASS。
 
@@ -160,4 +163,4 @@ PLAN 欠账：
 2. 整树既有环境基线失败（如 `mcp_server_colab_exec` 缺失、HOME/路径断言等）待整树跑完登记并保留为长期欠账。
 3. 7852 merge-colab 核内部元数据本执行端不可见（UNKNOWN）；若需严格登记面互查，需由主会话提供其报告/分支清单后补核。
 
-CHECKPOINT-7-20261222（chunk1 rc=1、chunk2 rc=0 已记录；chunk3 运行中；最终提交补全四块整树结果与 `COLAB-BETA-PROMOTE-CHECK-DONE`）
+CHECKPOINT-8-20261222（chunk1 rc=1、chunk2 rc=0、chunk3 rc=1 已记录；chunk4 运行中；最终提交补全四块整树结果与 `COLAB-BETA-PROMOTE-CHECK-DONE`）
