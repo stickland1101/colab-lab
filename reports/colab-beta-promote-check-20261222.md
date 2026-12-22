@@ -4,13 +4,13 @@
 - 结算 marker：`COLAB-BETA-PROMOTE-CHECK-DONE`
 - 性质：**纯只读核验 + 报告分支**。未改代码，未合 `main`/`beta`，未删任何分支，未部署；只推本支。
 - 待核 beta 头：`d6f88f8ef63c7cc921dcaa2fe63f6af290274d67`
-- 当前状态：**CHECKPOINT-8**（整树测试按文件拆为 4 chunk 顺序真跑；chunk1 rc=1、chunk2 rc=0、chunk3 rc=1，chunk4 运行中；最终提交补全整树结果与 marker）。
+- 当前状态：**CHECKPOINT-9**（第 4 次迁移后在新执行端 `9d58896745c0` 重跑 3 冒烟 + entrypoint；chunk1-3 已在目标 `d6f88f8` 完成记录，chunk4 运行中；并发现远端 `beta` 已被其他 lane 推进到 `55ef46a`，见 §1/§5）。
 
 ## 0. Gate0（正面核验）
 
 | 检查 | 实测 | 结果 |
 |---|---|---|
-| hostname 非控制面 `hcss-ecs-47d5` | 初始执行端 `b8ae46af1eab`；迁移执行端 `d3c1945ee9ca`、`b3c21dcf8a4d`、`01792fca2a27`（均非控制面；12-hex 不单独作为沙箱证明） | PASS |
+| hostname 非控制面 `hcss-ecs-47d5` | 初始执行端 `b8ae46af1eab`；迁移执行端 `d3c1945ee9ca`、`b3c21dcf8a4d`、`01792fca2a27`、`9d58896745c0`（均非控制面；12-hex 不单独作为沙箱证明） | PASS |
 | `/work` 存在且目标仓为 git 仓 | `/work/colab-lab` 存在，`git rev-parse --is-inside-work-tree` = `true` | PASS |
 | remote 经 `insteadOf` 指向 broker | 全局 rewrite：GitHub HTTPS/SSH、CNB HTTPS/SSH → `https://code.stickland.top/v1/cred/v1/git/git/...`；`origin` = `https://code.stickland.top/v1/cred/v1/git/git/github/stickland1101/colab-lab.git`；无匿名直连 `github.com` | PASS |
 | 磁盘充足 | `/work` 与 `/tmp` 同 overlay 108G，可用约 104G | PASS |
@@ -30,8 +30,10 @@ b5533208f8d407ac266155ce8aafab73e4428897	refs/heads/main
 
 | 分支 | 头 |
 |---|---|
-| `beta` | `d6f88f8ef63c7cc921dcaa2fe63f6af290274d67` |
+| `beta`（任务开始时） | `d6f88f8ef63c7cc921dcaa2fe63f6af290274d67` |
 | `main` | `b5533208f8d407ac266155ce8aafab73e4428897`（`Merge pull request #17 from stickland1101/beta`） |
+
+**结算前复核（2026-12-22T12:10Z，`ls-remote`）**：`main` 仍为 `b553320...`，但 `beta` 已被其他 lane 推进到 `55ef46a1525029eb970b6d06202d445e214dec4d`（`docs(reports): merge batch 1403 (MERGE-COLAB-BATCH-1403-DONE)`）。本 lane 未写 `beta`；任务指定目标 `d6f88f8` 的核验结论不变；同时如实登记 live `beta`：`origin/main...origin/beta` = `0 20`（beta 独有 20、main 独有 0），`main` 是 `beta` 祖先（live beta 可 FF），`d6f88f8..beta` 改 5 文件、+961/-20，含其他 lane 的 fix/report/test；不在本 lane 合入/部署授权内，本 lane 未合入。
 
 ## 2. 拓扑 / 独有提交清单 / 可 FF 判定
 
@@ -110,7 +112,7 @@ ROOT_HTTP=200
 | chunk1 | 631 | `python3 -m pytest -q -p no:cacheprovider --durations=10 -rf $(cat chunk1.files)`（文件清单存于该执行端 `/tmp/colab-promote-check-20261222/chunk1.files`，为 137 文件顺序前 47 个） | `rc=1`；`11 failed, 619 passed, 1 skipped in 466.07s (0:07:46)` |
 | chunk2 | 625 | 同上，清单 `chunk2.files`（29 files） | `rc=0`；`625 passed, 2 warnings, 45 subtests passed in 457.21s (0:07:37)` |
 | chunk3 | 800 | 同上，清单 `chunk3.files`（36 files） | `rc=1`；`10 failed, 782 passed, 8 skipped, 2 warnings, 23 subtests passed in 1178.35s (0:19:38)` |
-| chunk4 | 440 | 同上，清单 `chunk4.files`（25 files） | 运行中（started `2026-12-22T11:58:46Z`） |
+| chunk4 | 440 | 同上，清单 `chunk4.files`（25 files） | 运行中（第 4 次迁移后在 `9d58896745c0` 重新启动 `2026-12-22T12:10:54Z`；`wt-beta` 明确 detached at `d6f88f8`；chunk4 文件清单与迁移前一致） |
 
 chunk1 失败清单（**既有环境基线失败**，非本 lane 改动；详见 §5）：
 `test_account_prep.py::AccountPrepDryRunTest::test_proxy_coverage_gap_reported`；`test_colab_auth.py::GetCredentialsTest::{test_expired_creds_refresh_and_store,test_expired_without_refresh_token,test_get_account_token_no_token,test_get_account_token_refreshes,test_get_account_token_valid,test_install_patches_both_modules,test_valid_creds_no_refresh}`；`test_config.py::NamedAccessorsTest::test_defaults_with_clean_env`；`test_env_report.py::CollectHostTest::{test_keys_present,test_runtime_quirks_keys}`。
@@ -118,7 +120,7 @@ chunk1 失败清单（**既有环境基线失败**，非本 lane 改动；详见
 chunk3 失败清单（同为既有环境基线失败）：
 `test_login_finish.py::MainArgsTest::{test_empty_arg_returns_2,test_no_args_returns_2,test_url_without_code_returns_2}`；`test_login_start.py::PkceTest::{test_charset_and_length,test_pair_consistent,test_random_each_time,test_redirect_uri}`；`test_okx_sweep_lifecycle_20261211.py::test_lane_instructions_and_docs_force_clone_lane`；`test_remote_runner.py::RunCodeTest::{test_execute_failure_still_releases,test_success_releases}`。
 
-历史：执行端 `b8ae46af1eab` 09:01Z、`d3c1945ee9ca` 09:20Z（10:04Z 约 92%）、`b3c21dcf8a4d` 10:09Z（11:11Z 前约 75%）启动的整树运行均因容器迁移中断，**不把中断前 partial 当完成**；最终合并四块结果在结算提交给出总判定，不提前写成 PASS。
+历史：执行端 `b8ae46af1eab` 09:01Z、`d3c1945ee9ca` 09:20Z（10:04Z 约 92%）、`b3c21dcf8a4d` 10:09Z（11:11Z 前约 75%）启动的整树运行均因容器迁移中断；`01792fca2a27` 上 chunk1-3 已完成并落盘本报告，chunk4 在 11:58:46Z 启动后于 12:08:17Z 遭遇第 4 次迁移丢失；在 `9d58896745c0` 重建隔离 clone 后以同一算法重建 4 个 chunk（2496 tests；chunk4 25 files/440 tests 与迁移前一致），只重跑 chunk4，不重跑已落盘的 chunk1-3。**不把中断前 partial 当完成**；最终合并四块结果在结算提交给出总判定，不提前写成 PASS。
 
 ### 3.5 Shadow 出口
 
@@ -142,6 +144,7 @@ chunk3 失败清单（同为既有环境基线失败）：
 - 新问题（环境/流程）：会话中途三次网关错误迁移（执行端 `b8ae46af1eab` → `d3c1945ee9ca` → `b3c21dcf8a4d` → `01792fca2a27`），每次 `/work/colab-promote-check-20261222` 与 `/tmp/colab-promote-check-20261222` 均随旧容器丢失；前两次迁移分别中断约 92% 与约 75% 的整树 pytest。已三次从远端已推 checkpoint 分支重建隔离 clone（当前从 `6b40b74`），并在当前执行端重跑 3 条真冒烟（rc=0）与 entrypoint（rc=0/HTTP 200）。为抗周期性迁移，整树改为 4 个 chunk 顺序真跑并逐块把结果写入本报告/已推分支。迁移后曾在负载≈8 时重跑定向 pytest 180s 超时（进度 52%，非断言失败），不以此冒充通过，改由整树覆盖。
 - 新问题（broker 瞬断）：10:00Z 推送 checkpoint-3 (`677934d`) 时客户端报 HTTP 520/522，但随后 `ls-remote` 自核远端已含 `677934d`（提交实际落地，无强推、历史未改）。
 - 新问题（共享工作区观察）：`/work/colab-lab` 当前为 `fix/merge-colab-batch-20261222-1403` 且有未提交 `.lane-1403-results.tsv`，本 lane 全程未触碰；与 7852 merge-colab 的登记面重叠风险仅限共享 broker remote，无本地写冲突。
+- 新问题（第 4 次迁移 + beta 头被推进）：`2026-12-22T12:08:17Z` 会话再次迁移，执行端由 `01792fca2a27` 变为 `9d58896745c0`，当时正在跑 chunk4，结果丢失（chunk1-3 已有 checkpoint-8 落盘/推送）。重建 clone 时发现其他 lane 已把远端 `beta` 从 `d6f88f8` 推进到 `55ef46a`（merge-colab-batch-1403），而 `main` 仍 `b553320`；本 lane 仍只按任务目标 `d6f88f8` 跑整树（`wt-beta` 明确 checkout `d6f88f8`），不触碰/合并/推送 `beta` 或 `main`。live `beta` 当前为 main 后 20 提交、可 FF，交主会话/对应 lane 决定。
 - 既有环境基线债务（整树 pytest 预期仍有历史环境失败）待 §3.4 完成后如实登记；不把既有失败洗成全绿。
 - 生产部署/canary 状态本执行端不可见 → **UNKNOWN**，不按 PASS。
 
@@ -163,4 +166,4 @@ PLAN 欠账：
 2. 整树既有环境基线失败（如 `mcp_server_colab_exec` 缺失、HOME/路径断言等）待整树跑完登记并保留为长期欠账。
 3. 7852 merge-colab 核内部元数据本执行端不可见（UNKNOWN）；若需严格登记面互查，需由主会话提供其报告/分支清单后补核。
 
-CHECKPOINT-8-20261222（chunk1 rc=1、chunk2 rc=0、chunk3 rc=1 已记录；chunk4 运行中；最终提交补全四块整树结果与 `COLAB-BETA-PROMOTE-CHECK-DONE`）
+CHECKPOINT-9-20261222（chunk1-3 已记录；chunk4 在第 4 次迁移后重跑中；并登记 `beta` 已被其他 lane 推进到 `55ef46a`；最终提交补全四块整树结果与 `COLAB-BETA-PROMOTE-CHECK-DONE`）
