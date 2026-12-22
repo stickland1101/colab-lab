@@ -1915,6 +1915,12 @@ class KaggleLeaseController:
         try:
             import supply_policy as sp
 
+            account = str(rec.get("account") or "")
+            entry = state.accounts.get(sp.acct_key("kaggle", account)) or {}
+            # 同一时间戳的整批死亡（例如 5 槽同批 queue_timeout）按一次事故
+            # 记账，避免把一次同步批次放大成连续 5 次失败、误熔断 2h。
+            if float(entry.get("last_death_at") or 0.0) >= float(now):
+                return
             started = _as_float(rec.get("started_at"))
             if started <= 0:
                 started = _as_float(rec.get("activated_at"))
@@ -1924,7 +1930,7 @@ class KaggleLeaseController:
             sp.record_death(
                 state,
                 "kaggle",
-                str(rec.get("account") or ""),
+                account,
                 lifetime,
                 now,
             )
