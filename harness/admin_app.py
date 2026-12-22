@@ -5590,6 +5590,8 @@ def main(argv: list[str] | None = None) -> int:
                 policy_dir if (policy_dir := rotation_controller_mod.default_relay_policy_dir()).is_dir()
                 else None
             ),
+            # 统一台账只读水位（keeper/dash 与 CLI 同一口径）；不参与调度。
+            bridge_db_path=rotation_controller_mod.default_bridge_db_path(),
         )
         # bridge 维护策略（阻塞开时）经 relay 后端端口直达 serve 健康/执行面：
         # 端口映射实时读 RotationController.proxy_upstreams()（端口迁移后

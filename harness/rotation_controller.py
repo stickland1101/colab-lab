@@ -385,6 +385,11 @@ def default_executor_events_path() -> Path:
     return config.state_dir().parent / "bridge" / EXECUTOR_EVENTS_FILENAME
 
 
+def default_bridge_db_path() -> Path:
+    """统一 bridge.db 台账路径：沿用 bridge 的 ``BRIDGE_DB`` 约定。"""
+    return sw.default_bridge_db_path()
+
+
 def default_relay_status_path() -> Path:
     """bridge relay 的状态文件：每个后端端口是否真的在监听、失败原因。
 
@@ -1567,6 +1572,7 @@ class RotationController:
         relay_policy_dir: str | Path | None = None,
         relay_policy_src_dir: str | Path | None = None,
         relay_status_path: str | Path | None = None,
+        bridge_db_path: str | Path | None = None,
         port_probe: Callable[[int], bool] | None = None,
         port_reconcile_interval_s: float = PORT_RECONCILE_INTERVAL_S,
         pre_stop_rescue: Callable[[str, str, str], dict[str, Any] | None] | None = None,
@@ -1625,6 +1631,12 @@ class RotationController:
             if relay_status_path
             else default_relay_status_path()
         )
+        #: 统一 bridge.db 台账（schema v9 pool_watermark / supply_alerts）。
+        #: keeper/dash 只读消费；不参与本控制器的租约调度决策。
+        self.bridge_db_path = (
+            Path(bridge_db_path).expanduser() if bridge_db_path else None
+        )
+        self._supply_ledger_cache: tuple[float, dict[str, Any]] | None = None
         #: 端口试绑探测（测试注入点）：(port) -> 宿主上是否可绑。默认真实试绑。
         self._port_probe = port_probe or probe_port_bindable
         #: 端口对账节奏：首 tick / 映射文件变化立即跑，其余按这个间隔复查。
@@ -5932,6 +5944,7 @@ class RotationController:
             "pending_disk_writes": len(self._pending_disk_writes),
             # ENOSPC 降级状态与降级区间（磁盘满时内存态为准，恢复后自动补写）。
             "disk_guard": self._disk_guard_status(),
+            "supply_ledger": self._supply_ledger_snapshot(),
         }
         self._state = doc
         self._write_json_deferred(self.state_path, doc, "rotation state")
@@ -5950,6 +5963,19 @@ class RotationController:
             ),
         )
 
+    def _supply_ledger_snapshot(self) -> dict[str, Any]:
+        """keeper/dash 只读水位快照；10s 缓存，失败也不影响 overview。"""
+        if self.bridge_db_path is None:
+            return {"status": "disabled", "db_path": None, "counts": {}, "unknown": []}
+        now = float(self.now())
+        if self._supply_ledger_cache is not None:
+            cached_at, cached = self._supply_ledger_cache
+            if 0 <= now - cached_at < 10.0:
+                return cached
+        data = sw.supply_ledger_snapshot(self.bridge_db_path, now=now)
+        self._supply_ledger_cache = (now, data)
+        return data
+
     def snapshot(self) -> dict[str, Any]:
         """最近一次 tick 的状态（admin overview / UI 读它，不另起状态源）。"""
         if self._state is not None:
@@ -5958,6 +5984,7 @@ class RotationController:
             # doc 组装之后，不能用落盘时的旧快照盖掉。
             snap["pending_disk_writes"] = len(self._pending_disk_writes)
             snap["alerts"] = list(self._alerts)
+            snap["supply_ledger"] = self._supply_ledger_snapshot()
             return snap
         return {
             "version": 1,

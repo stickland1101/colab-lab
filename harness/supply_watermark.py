@@ -704,41 +704,600 @@ def replenish_from_watermark(
     return wi, plan
 
 
+# ---------------------------------------------------------------------------
+# 统一 DB 台账的只读 reader（与 bridge internal/supplyread 同口径）
+# ---------------------------------------------------------------------------
+#
+# bridge 的 writer 把每轮供给水位写进 ``bridge.db`` 的 schema v9
+# ``pool_watermark``（每池一行）与 ``supply_alerts``（开/关历史）。keeper 和
+# dash 各自独立只读消费这份台账。colab-lab 侧此前只有 relay-status 采样，
+# 看不到台账里的真实行；这里补上同一口径的窄 reader：
+#
+# * 只读打开（``mode=ro&immutable=1``），绝不创建 -wal/-shm，也不改 DB 字节；
+# * DB/表/行缺失 => ``no_data``，绝不合成 0；
+# * 行存在但 relay 未观测或超过新鲜窗口 => ``stale``，数值省略（UNKNOWN）；
+# * 真实 0 是测量值，保留并显示为 0。
+
+STATUS_OK = "ok"
+STATUS_NO_DATA = "no_data"
+STATUS_STALE = "stale"
+STATUS_ERROR = "error"
+STATUS_PARTIAL = "partial"
+STATUS_MISMATCH = "mismatch"
+
+#: 与 bridge supplyread.DefaultRelayMaxAgeMS 一致（writer 默认 5 分钟）。
+DEFAULT_LEDGER_MAX_AGE_S = 300.0
+MAX_ALERT_ROWS = 64
+
+
+def default_bridge_db_path() -> "Path":
+    """统一台账默认路径：``BRIDGE_DB`` > colab-lab 状态目录旁的 bridge 状态。"""
+    import os
+    from pathlib import Path
+
+    env = os.environ.get("BRIDGE_DB")
+    if env:
+        return Path(env).expanduser()
+    try:
+        import config
+
+        return config.state_dir().parent / "bridge" / "bridge.db"
+    except Exception:  # noqa: BLE001 - CLI 在没装 config 的裸环境也要能跑
+        return Path.home() / ".local" / "state" / "bridge" / "bridge.db"
+
+
+def _open_passive(db_path: Any):
+    """严格只读打开 SQLite；缺失/空文件返回 None（no_data，不建库）。"""
+    import sqlite3
+    from pathlib import Path
+    from urllib.parse import quote
+
+    raw = str(db_path or "").strip()
+    if not raw:
+        return None
+    path = Path(raw).expanduser()
+    if not path.is_file() or path.stat().st_size == 0:
+        return None
+    uri = f"file:{quote(str(path.resolve()), safe='/')}?mode=ro&immutable=1"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    # 双保险：即使 URI 参数被环境改写，连接也不接受写语句。
+    conn.execute("PRAGMA query_only=ON")
+    return conn
+
+
+@dataclass(frozen=True)
+class LedgerPool:
+    """``pool_watermark`` 最新 epoch 的一行。"""
+
+    pool: str
+    observed_at_ms: int
+    relay_agents: int
+    relay_observed: bool
+    provider_active: int = 0
+    provider_observed: bool = False
+    active_minus_agents: int = 0
+    cooldown_until_max: int = 0
+    successor_state: str = ""
+
+
+@dataclass(frozen=True)
+class LedgerAlert:
+    dedupe_key: str
+    rule: str
+    object: str
+    summary: str
+    opened_at_ms: int
+    last_seen_at_ms: int
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "dedupe_key": self.dedupe_key,
+            "rule": self.rule,
+            "object": self.object,
+            "summary": self.summary,
+            "opened_at_ms": self.opened_at_ms,
+            "last_seen_at_ms": self.last_seen_at_ms,
+        }
+
+
+@dataclass(frozen=True)
+class SupplyPoolView:
+    """单池新鲜度视图：stale/no_data 时数值字段为 None，绝不填 0。"""
+
+    pool: str
+    status: str
+    relay_agents: int | None = None
+    relay_observed: bool = False
+    observed_at_ms: int | None = None
+    age_s: int | None = None
+    provider_active: int | None = None
+    provider_observed: bool = False
+    active_minus_agents: int | None = None
+    cooldown_until_max: int | None = None
+    successor_state: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"pool": self.pool, "status": self.status}
+        for key in (
+            "relay_agents",
+            "observed_at_ms",
+            "age_s",
+            "provider_active",
+            "active_minus_agents",
+            "cooldown_until_max",
+        ):
+            value = getattr(self, key)
+            if value is not None:
+                out[key] = value
+        if self.relay_observed:
+            out["relay_observed"] = True
+        if self.provider_observed:
+            out["provider_observed"] = True
+        if self.successor_state:
+            out["successor_state"] = self.successor_state
+        return out
+
+
+@dataclass(frozen=True)
+class LedgerSummary:
+    """最新 epoch 的各池台账行 + 当前打开的告警。"""
+
+    available: bool = False
+    observed_at_ms: int = 0
+    pools: dict[str, LedgerPool] = field(default_factory=dict)
+    open_alerts: tuple[LedgerAlert, ...] = ()
+
+    def view(self, pool: str, now: float, max_age_s: float = DEFAULT_LEDGER_MAX_AGE_S) -> SupplyPoolView:
+        row = self.pools.get(str(pool))
+        if row is None:
+            return SupplyPoolView(pool=str(pool), status=STATUS_NO_DATA)
+        now_ms = int(float(now) * 1000)
+        max_age_ms = int(max(0.0, float(max_age_s)) * 1000) or int(DEFAULT_LEDGER_MAX_AGE_S * 1000)
+        age = max(0, (now_ms - row.observed_at_ms) // 1000)
+        view = SupplyPoolView(
+            pool=row.pool,
+            status=STATUS_STALE,
+            relay_observed=row.relay_observed,
+            observed_at_ms=row.observed_at_ms,
+            age_s=age,
+        )
+        fresh = (now_ms - row.observed_at_ms) <= max_age_ms and (
+            now_ms - row.observed_at_ms
+        ) >= -60_000
+        if not row.relay_observed or not fresh:
+            return view
+        view = SupplyPoolView(
+            pool=row.pool,
+            status=STATUS_OK,
+            relay_agents=row.relay_agents,
+            relay_observed=True,
+            observed_at_ms=row.observed_at_ms,
+            age_s=age,
+            successor_state=row.successor_state,
+        )
+        if row.provider_observed:
+            view = SupplyPoolView(
+                **{
+                    **view.__dict__,
+                    "provider_active": row.provider_active,
+                    "provider_observed": True,
+                    "active_minus_agents": row.active_minus_agents,
+                    "cooldown_until_max": row.cooldown_until_max,
+                }
+            )
+        return view
+
+    def as_dict(
+        self,
+        now: float,
+        max_age_s: float = DEFAULT_LEDGER_MAX_AGE_S,
+        pools: Sequence[str] = (POOL_COLAB, POOL_KAGGLE, POOL_RESIDENT),
+    ) -> dict[str, Any]:
+        return {
+            "available": bool(self.available),
+            "observed_at_ms": self.observed_at_ms or None,
+            "pools": {p: self.view(p, now, max_age_s).as_dict() for p in pools},
+            "open_alerts": [a.as_dict() for a in self.open_alerts],
+        }
+
+
+def read_supply_ledger(db_path: Any, now: float | None = None) -> LedgerSummary:
+    """只读读取 ``bridge.db`` 的 pool_watermark 最新 epoch + 打开告警。
+
+    缺失 DB/表/行返回 ``LedgerSummary()``；真实读失败抛 sqlite3.Error。
+    ``now`` 只用于保持调用签名一致，台账行自带 observed_at_ms。
+    """
+    del now  # 时间判断交给 view()/freshness，reader 只搬真实行。
+    conn = _open_passive(db_path)
+    if conn is None:
+        return LedgerSummary()
+    try:
+        tables = {
+            str(row[0])
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name IN ('pool_watermark','supply_alerts')"
+            )
+        }
+        if "pool_watermark" not in tables:
+            return LedgerSummary()
+        pools: dict[str, LedgerPool] = {}
+        observed_at = 0
+        for row in conn.execute(
+            "SELECT observed_at_ms,pool,relay_agents,relay_observed,"
+            "provider_active,provider_observed,active_minus_agents,"
+            "cooldown_until_max,successor_state FROM pool_watermark "
+            "WHERE observed_at_ms=(SELECT MAX(observed_at_ms) FROM pool_watermark) "
+            "ORDER BY pool"
+        ):
+            p = LedgerPool(
+                pool=str(row["pool"]),
+                observed_at_ms=int(row["observed_at_ms"]),
+                relay_agents=int(row["relay_agents"]),
+                relay_observed=bool(row["relay_observed"]),
+                provider_active=int(row["provider_active"]),
+                provider_observed=bool(row["provider_observed"]),
+                active_minus_agents=int(row["active_minus_agents"]),
+                cooldown_until_max=int(row["cooldown_until_max"]),
+                successor_state=str(row["successor_state"] or ""),
+            )
+            pools[p.pool] = p
+            observed_at = max(observed_at, p.observed_at_ms)
+        alerts: list[LedgerAlert] = []
+        if "supply_alerts" in tables:
+            for row in conn.execute(
+                "SELECT dedupe_key,rule,object,summary,opened_at_ms,last_seen_at_ms "
+                "FROM supply_alerts WHERE state='open' ORDER BY rule,object LIMIT ?",
+                (MAX_ALERT_ROWS,),
+            ):
+                alerts.append(
+                    LedgerAlert(
+                        dedupe_key=str(row["dedupe_key"]),
+                        rule=str(row["rule"]),
+                        object=str(row["object"]),
+                        summary=str(row["summary"]),
+                        opened_at_ms=int(row["opened_at_ms"]),
+                        last_seen_at_ms=int(row["last_seen_at_ms"]),
+                    )
+                )
+        return LedgerSummary(
+            available=bool(pools),
+            observed_at_ms=observed_at,
+            pools=pools,
+            open_alerts=tuple(alerts),
+        )
+    finally:
+        conn.close()
+
+
+@dataclass(frozen=True)
+class RelayAgentPoolView:
+    status: str
+    count: int | None = None
+    age_s: int | None = None
+    observed_at_ms: int | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"status": self.status}
+        for key in ("count", "age_s", "observed_at_ms"):
+            value = getattr(self, key)
+            if value is not None:
+                out[key] = value
+        return out
+
+
+@dataclass(frozen=True)
+class RelayAgentsSummary:
+    """``relay_agents`` 真实行的只读新鲜度视图（与 bridge 同口径）。"""
+
+    status: str = STATUS_NO_DATA
+    by_pool: dict[str, int] = field(default_factory=dict)
+    pools: dict[str, RelayAgentPoolView] = field(default_factory=dict)
+    total: int = 0
+    observed_at_ms: int | None = None
+    age_s: int | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"status": self.status}
+        if self.by_pool:
+            out["by_pool"] = dict(self.by_pool)
+        if self.pools:
+            out["pools"] = {k: v.as_dict() for k, v in self.pools.items()}
+        if self.total:
+            out["total"] = self.total
+        if self.observed_at_ms is not None:
+            out["observed_at_ms"] = self.observed_at_ms
+        if self.age_s is not None:
+            out["age_s"] = self.age_s
+        return out
+
+
+def read_relay_agents(
+    db_path: Any,
+    now: float | None = None,
+    max_age_s: float = DEFAULT_LEDGER_MAX_AGE_S,
+) -> RelayAgentsSummary:
+    """只读 ``relay_agents`` 行并按池计数；stale 时不给 by_pool。"""
+    import json as _json
+    import time as _time
+
+    max_age_ms = int(max(0.0, float(max_age_s)) * 1000) or int(
+        DEFAULT_LEDGER_MAX_AGE_S * 1000
+    )
+    now_ms = int(float(now if now is not None else _time.time()) * 1000)
+    conn = _open_passive(db_path)
+    if conn is None:
+        return RelayAgentsSummary()
+    try:
+        has_table = conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='relay_agents'"
+        ).fetchone()[0]
+        if not has_table:
+            return RelayAgentsSummary()
+        aggs: dict[str, dict[str, Any]] = {}
+        total = 0
+        newest = 0
+        for row in conn.execute(
+            "SELECT name,last_seen_at,metadata_json FROM relay_agents ORDER BY relay_group_id,name"
+        ):
+            name = str(row["name"] or "")
+            last_seen = int(row["last_seen_at"] or 0)
+            try:
+                meta = _json.loads(str(row["metadata_json"] or "{}"))
+            except ValueError:
+                meta = {}
+            if not isinstance(meta, dict):
+                meta = {}
+            pool = str(meta.get("by_pool") or meta.get("pool") or "").strip()
+            if not pool:
+                pool = classify_supply_pool(name)
+            seen = last_seen
+            if seen <= 0:
+                seen = int(meta.get("observed_at_ms") or 0)
+            seen = max(seen, int(meta.get("observed_at_ms") or 0))
+            agg = aggs.setdefault(
+                pool,
+                {"count": 0, "max_observed": 0, "stale_flag": False},
+            )
+            agg["count"] += 1
+            agg["max_observed"] = max(int(agg["max_observed"]), seen)
+            freshness = str(meta.get("freshness") or "").strip().lower()
+            if freshness in ("stale", "unknown"):
+                agg["stale_flag"] = True
+            newest = max(newest, seen)
+            total += 1
+        if total == 0:
+            return RelayAgentsSummary()
+        age = max(0, (now_ms - newest) // 1000)
+        out = RelayAgentsSummary(
+            status=STATUS_OK,
+            observed_at_ms=newest,
+            age_s=age,
+        )
+        pool_views: dict[str, RelayAgentPoolView] = {}
+        by_pool: dict[str, int] = {}
+        any_stale = False
+        for pool in sorted(aggs):
+            agg = aggs[pool]
+            at = int(agg["max_observed"])
+            page = max(0, (now_ms - at) // 1000)
+            fresh = not agg["stale_flag"] and (now_ms - at) <= max_age_ms and (
+                now_ms - at
+            ) >= -60_000
+            if fresh:
+                pool_views[pool] = RelayAgentPoolView(
+                    status=STATUS_OK,
+                    count=int(agg["count"]),
+                    age_s=page,
+                    observed_at_ms=at,
+                )
+                by_pool[pool] = int(agg["count"])
+            else:
+                pool_views[pool] = RelayAgentPoolView(
+                    status=STATUS_STALE, age_s=page, observed_at_ms=at
+                )
+                any_stale = True
+        if any_stale:
+            return RelayAgentsSummary(
+                status=STATUS_STALE,
+                pools=pool_views,
+                total=total,
+                observed_at_ms=newest,
+                age_s=age,
+            )
+        return RelayAgentsSummary(
+            status=STATUS_OK,
+            by_pool=by_pool,
+            pools=pool_views,
+            total=total,
+            observed_at_ms=newest,
+            age_s=age,
+        )
+    finally:
+        conn.close()
+
+
+def aggregate_supply_status(views: Sequence[SupplyPoolView], error: str = "") -> str:
+    """最差状态：error > stale > no_data > ok（部分缺失仍是 no_data）。"""
+    if error:
+        return STATUS_ERROR
+    statuses = {v.status for v in views}
+    if STATUS_STALE in statuses:
+        return STATUS_STALE
+    if STATUS_NO_DATA in statuses:
+        return STATUS_NO_DATA
+    if STATUS_OK in statuses:
+        return STATUS_OK
+    return STATUS_NO_DATA
+
+
+def reconcile_supply_agents(
+    ledger: LedgerSummary,
+    relay_agents: RelayAgentsSummary,
+    now: float,
+    max_age_s: float = DEFAULT_LEDGER_MAX_AGE_S,
+    pools: Sequence[str] = (POOL_COLAB, POOL_KAGGLE, POOL_RESIDENT),
+) -> dict[str, Any]:
+    """台账水位 vs relay_agents 真实行的逐池对账。
+
+    只有两侧都新鲜时才比较数值；任一侧 stale/missing 就显式 UNKNOWN，
+    不把缺失折成 0，也不把旧值当当前值。"""
+    rows: list[dict[str, Any]] = []
+    counts: dict[str, int] = {}
+    unknown: list[str] = []
+    mismatched: list[str] = []
+    for pool in pools:
+        lv = ledger.view(pool, now, max_age_s)
+        rv = relay_agents.pools.get(pool)
+        row: dict[str, Any] = {"pool": pool}
+        if lv.status == STATUS_OK and rv is not None and rv.status == STATUS_OK:
+            left = int(lv.relay_agents or 0)
+            right = int(rv.count or 0)
+            row.update(
+                {
+                    "status": STATUS_OK if left == right else STATUS_MISMATCH,
+                    "watermark_agents": left,
+                    "relay_agents": right,
+                    "delta": right - left,
+                }
+            )
+            counts[pool] = left
+            if left != right:
+                mismatched.append(pool)
+        elif lv.status == STATUS_OK or (rv is not None and rv.status == STATUS_OK):
+            row["status"] = STATUS_PARTIAL
+            if lv.status == STATUS_OK:
+                row["watermark_agents"] = int(lv.relay_agents or 0)
+                counts[pool] = int(lv.relay_agents or 0)
+            if rv is not None and rv.status == STATUS_OK:
+                row["relay_agents"] = int(rv.count or 0)
+            unknown.append(pool)
+        elif lv.status == STATUS_STALE or (rv is not None and rv.status == STATUS_STALE):
+            row["status"] = STATUS_STALE
+            unknown.append(pool)
+        else:
+            row["status"] = STATUS_NO_DATA
+            unknown.append(pool)
+        rows.append(row)
+    if mismatched:
+        status = STATUS_MISMATCH
+    elif any(r["status"] == STATUS_STALE for r in rows):
+        status = STATUS_STALE
+    elif any(r["status"] == STATUS_PARTIAL for r in rows):
+        status = STATUS_PARTIAL
+    elif all(r["status"] == STATUS_NO_DATA for r in rows):
+        status = STATUS_NO_DATA
+    elif any(r["status"] == STATUS_OK for r in rows):
+        status = STATUS_OK
+    else:
+        status = STATUS_NO_DATA
+    return {
+        "status": status,
+        "counts": counts,
+        "unknown": unknown,
+        "mismatched": mismatched,
+        "pools": rows,
+    }
+
+
+def supply_ledger_snapshot(
+    db_path: Any,
+    now: float | None = None,
+    max_age_s: float = DEFAULT_LEDGER_MAX_AGE_S,
+    pools: Sequence[str] = (POOL_COLAB, POOL_KAGGLE, POOL_RESIDENT),
+) -> dict[str, Any]:
+    """keeper/dash 用的只读快照：三池台数 + 真实 agent 行对账。
+
+    永不写 DB、永不发网络请求；真实读失败也折成 status=error 的可见结果，
+    不让面板因为台账损坏而整体 500。"""
+    import time
+
+    at = float(now if now is not None else time.time())
+    try:
+        ledger = read_supply_ledger(db_path, at)
+        relay_agents = read_relay_agents(db_path, at, max_age_s)
+    except Exception as exc:  # noqa: BLE001 - 面板必须可见失败而不是崩
+        return {
+            "db_path": str(db_path or ""),
+            "status": STATUS_ERROR,
+            "error": str(exc),
+            "counts": {},
+            "unknown": list(pools),
+        }
+    reconcile = reconcile_supply_agents(ledger, relay_agents, at, max_age_s, pools)
+    views = [ledger.view(p, at, max_age_s) for p in pools]
+    return {
+        "db_path": str(db_path or ""),
+        "status": reconcile["status"],
+        "supply_status": aggregate_supply_status(views),
+        "counts": reconcile["counts"],
+        "unknown": reconcile["unknown"],
+        "mismatched": reconcile["mismatched"],
+        "pools": [v.as_dict() for v in views],
+        "relay_agents": relay_agents.as_dict(),
+        "reconcile": reconcile,
+        "open_alerts": [a.as_dict() for a in ledger.open_alerts],
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
-    """小型只读 CLI：读 relay-status 打印一次水位（便于现场 smoke）。"""
+    """只读 CLI：relay-status 和/或统一 DB 台账打印一次水位。"""
     import argparse
 
-    parser = argparse.ArgumentParser(description="采样 colab-lab 供给水位")
-    parser.add_argument("--relay-status", required=True, help="relay-status.json 路径")
+    parser = argparse.ArgumentParser(description="采样 colab-lab 供给水位（只读）")
+    parser.add_argument("--relay-status", default=None, help="relay-status.json 路径")
+    parser.add_argument(
+        "--db",
+        default=None,
+        help="统一 bridge.db 路径（缺省 BRIDGE_DB 或 ~/.local/state/bridge/bridge.db）",
+    )
+    parser.add_argument("--max-age", type=float, default=DEFAULT_LEDGER_MAX_AGE_S, help="台账新鲜窗口秒")
     parser.add_argument("--now", type=float, default=None, help="调试用时间覆盖")
     parser.add_argument("--json", action="store_true", help="输出完整 JSON")
     args = parser.parse_args(argv)
+    if not args.relay_status and not args.db:
+        parser.error("至少给 --relay-status 或 --db")
 
     import time
 
     now = float(args.now) if args.now is not None else time.time()
-    try:
-        with open(args.relay_status, encoding="utf-8") as fh:
-            doc = json.load(fh)
-    except (OSError, ValueError) as exc:
-        print(f"读 relay-status 失败：{exc}")
-        return 1
-    if not isinstance(doc, dict):
-        print("relay-status 顶层不是 object")
-        return 1
-    watermark = sample_watermark(
-        doc.get("groups"),
-        now=now,
-        updated=doc.get("updated"),
-    )
-    if args.json:
-        print(json.dumps(watermark.as_dict(), ensure_ascii=False, indent=2, sort_keys=True))
-    else:
-        observed = watermark.observed_pools()
-        print(
-            f"supply ts={int(now)} fresh={watermark.relay_fresh} "
-            f"observed={observed or '{}'} unknown_groups={watermark.unknown_groups}"
+    result: dict[str, Any] = {"now": now}
+    if args.relay_status:
+        try:
+            with open(args.relay_status, encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except (OSError, ValueError) as exc:
+            print(f"读 relay-status 失败：{exc}")
+            return 1
+        if not isinstance(doc, dict):
+            print("relay-status 顶层不是 object")
+            return 1
+        watermark = sample_watermark(
+            doc.get("groups"),
+            now=now,
+            updated=doc.get("updated"),
         )
+        result["relay_status"] = watermark.as_dict()
+    if args.db:
+        result["ledger"] = supply_ledger_snapshot(
+            args.db, now=now, max_age_s=args.max_age
+        )
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+    else:
+        ledger = result.get("ledger") or {}
+        print(
+            f"supply ts={int(now)} db={ledger.get('db_path', '-')} "
+            f"status={ledger.get('status', '-')} counts={ledger.get('counts', {})} "
+            f"unknown={ledger.get('unknown', [])}"
+        )
+        if "relay_status" in result:
+            rs = result["relay_status"]
+            print(
+                f"relay-status fresh={rs.get('relay_fresh')} "
+                f"observed={rs.get('observed_pools') or {}} unknown_groups={rs.get('unknown_groups')}"
+            )
     return 0
 
 
