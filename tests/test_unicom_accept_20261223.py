@@ -124,6 +124,47 @@ class UnicomAcceptTest(unittest.TestCase):
         checks = ua.check_backends(self.write("conflict.json", doc))
         self.assertEqual(self.status(checks, "backends.unicom-entry"), ua.BLOCKED)
 
+    # ---- backends isolation -------------------------------------------
+    def test_backends_isolation_clean(self):
+        doc = json.loads(Path(self.backends()).read_text())
+        doc["backends"].append(
+            {
+                "name": "colab",
+                "url": "http://127.0.0.1:18080",
+                "token_file": str(self.base / "colab.token"),
+            }
+        )
+        iso = ua.check_backends_isolation(self.write("iso-ok.json", doc))
+        self.assertEqual(iso.status, ua.PASS, iso.detail)
+
+    def test_backends_isolation_shared_url_and_token_blocked(self):
+        doc = json.loads(Path(self.backends()).read_text())
+        doc["backends"].append(
+            {
+                "name": "colab",
+                "url": doc["backends"][0]["url"],
+                "token_file": doc["backends"][0]["token_file"],
+            }
+        )
+        iso = ua.check_backends_isolation(self.write("iso-shared.json", doc))
+        self.assertEqual(iso.status, ua.BLOCKED)
+        self.assertIn("url-shared-with=colab", iso.detail)
+        self.assertIn("token-shared-with=colab", iso.detail)
+
+    def test_backends_isolation_alias_roots_key_blocked(self):
+        doc = json.loads(Path(self.backends()).read_text())
+        doc["allowed_roots"]["unicom-win"] = [r"C:\work", r"C:\Windows\Temp"]
+        iso = ua.check_backends_isolation(self.write("iso-alias.json", doc))
+        self.assertEqual(iso.status, ua.BLOCKED)
+        self.assertIn("alias-roots-key=unicom-win", iso.detail)
+
+    def test_backends_isolation_shared_roots_blocked(self):
+        doc = json.loads(Path(self.backends()).read_text())
+        doc["allowed_roots"]["colab"] = list(doc["allowed_roots"]["unicom"])
+        iso = ua.check_backends_isolation(self.write("iso-roots.json", doc))
+        self.assertEqual(iso.status, ua.BLOCKED)
+        self.assertIn("allowed-roots-shared-with=colab", iso.detail)
+
     # ---- token ---------------------------------------------------------
     def test_token_never_read_and_mode_enforced(self):
         good = ua.check_token_file(self.token())
@@ -164,6 +205,75 @@ class UnicomAcceptTest(unittest.TestCase):
             self.spec("auto.json", ["-backend", "auto"]), label="r", expect="colab"
         )
         self.assertEqual(auto.status, ua.BLOCKED)
+
+    # ---- installed_version --------------------------------------------
+    def codeg_agents(self, probe=None, remote=None, drop=()) -> str:
+        rows = [
+            {
+                "agent_type": "custom:pi-unicom-probe",
+                "registry_id": "pi-unicom-probe",
+                "enabled": True,
+                "installed_version": probe,
+            },
+            {
+                "agent_type": "custom:pi-remote",
+                "registry_id": "pi-remote",
+                "enabled": True,
+                "installed_version": remote,
+            },
+        ]
+        rows = [row for row in rows if row["registry_id"] not in drop]
+        return self.write("codeg-agents.json", rows)
+
+    def agent_status(self, *, exists=True, version="0.1.0", failure=None) -> str:
+        row = {
+            "backend": "unicom-win",
+            "adapter": "pi-unicom-probe",
+            "exists": exists,
+            "version": version,
+        }
+        if failure:
+            row["failure"] = failure
+        return self.write(
+            "agent-status.json",
+            {
+                "updated": 0,
+                "agents": [
+                    {
+                        "registry_id": "pi-unicom-probe",
+                        "registration": "loaded",
+                        "remote": [row],
+                    }
+                ],
+            },
+        )
+
+    def test_codeg_installed_version_null_is_unknown(self):
+        checks = ua.check_codeg_agents(self.codeg_agents())
+        self.assertEqual(self.status(checks, "installed.codeg-pi-unicom-probe"), ua.UNKNOWN)
+        self.assertEqual(self.status(checks, "installed.codeg-pi-remote"), ua.UNKNOWN)
+
+    def test_codeg_installed_version_aligned_pass_and_mismatch_blocked(self):
+        path = self.codeg_agents(probe="0.1.0", remote="0.1.0")
+        checks = ua.check_codeg_agents(path, "0.1.0")
+        self.assertEqual(self.status(checks, "installed.codeg-pi-unicom-probe"), ua.PASS)
+        self.assertEqual(self.status(checks, "installed.codeg-pi-remote"), ua.PASS)
+        bad = ua.check_codeg_agents(path, "0.2.0")
+        self.assertEqual(self.status(bad, "installed.codeg-pi-unicom-probe"), ua.BLOCKED)
+
+    def test_codeg_installed_version_missing_agent_blocked(self):
+        checks = ua.check_codeg_agents(self.codeg_agents("0.1.0", "0.1.0", drop=("pi-remote",)))
+        self.assertEqual(self.status(checks, "installed.codeg-pi-remote"), ua.BLOCKED)
+
+    def test_agent_status_remote_adapter_verdicts(self):
+        self.assertEqual(ua.check_agent_status(self.agent_status())[0].status, ua.PASS)
+        self.assertEqual(
+            ua.check_agent_status(self.agent_status(exists=False))[0].status, ua.BLOCKED
+        )
+        self.assertEqual(ua.check_agent_status(self.agent_status(version=""))[0].status, ua.UNKNOWN)
+        self.assertEqual(
+            ua.check_agent_status(self.agent_status(failure="timeout"))[0].status, ua.UNKNOWN
+        )
 
     # ---- relay ---------------------------------------------------------
     def test_relay_windows_pass_linux_blocked(self):
@@ -220,6 +330,9 @@ class UnicomAcceptTest(unittest.TestCase):
             "--sched", self.write("s.json", {"routing": {"order": ["colab"]}}),
             "--probe-spec", self.spec("p.json", ["-backend", "unicom"]),
             "--remote-spec", self.spec("r.json", ["-backend", "colab"]),
+            "--codeg-agents", self.codeg_agents(probe="0.1.0", remote="0.1.0"),
+            "--agent-status", self.agent_status(),
+            "--expect-installed-version", "0.1.0",
             "--nginx-site", nginx,
             "--relay-health-url", self.relay({"os": "windows", "ok": True}),
             "--evidence", self.write("e.txt", "TRUE-CANARY-PASS os=windows\n"),
