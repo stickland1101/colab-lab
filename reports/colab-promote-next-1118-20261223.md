@@ -149,5 +149,7 @@ A	reports/merge-colab-next-1048-20261223.md
 
 `COLAB-PROMOTE-NEXT-1118-DONE`
 
-- 本支头自核：推送后 `git ls-remote origin refs/heads/fix/colab-promote-next-1118-20261223`（最终头以推送输出为准，见远端实况）。
+- Checkpoint 1：`181a39c771ccf3119e200f3dd5d1bb57c796823a`（本报告首推，push rc=0）。
+- 支头自核（checkpoint 1）：`git ls-remote origin refs/heads/fix/colab-promote-next-1118-20261223` → `181a39c771ccf3119e200f3dd5d1bb57c796823a`，rc=0，与推送输出一致。
+- 结算时三头复核：`beta=0d2411550e838d966d232def6fac7e5651026601`、`main=0f0ff76476a23a1c5c912e9fe37801953314c798`、`fix/merge-colab-next-1048-20261223=27fe4e3ea5719dccc8dd9f967ee1825a0adcaaf3`，均未变。
 - 本 lane 只推本 fix 支；`beta`/`main` 保持 §1 三头值未动。
