@@ -34,6 +34,39 @@ class _Relay(BaseHTTPRequestHandler):
         pass
 
 
+class _CodegAPI(BaseHTTPRequestHandler):
+    """codeg 只读 API 的 loopback stub；记录每一次请求。"""
+
+    payload: object = []
+    code = 200
+    requests: list = []
+
+    def do_POST(self):  # noqa: N802 - http.server 约定
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length)
+        type(self).requests.append(
+            ("POST", self.path, self.headers.get("Authorization"), body)
+        )
+        if self.path != "/api/acp_list_agents":
+            self.send_response(404)
+            self.end_headers()
+            return
+        raw = json.dumps(self.payload).encode()
+        self.send_response(self.code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):  # noqa: N802 - http.server 约定
+        type(self).requests.append(("GET", self.path, None, b""))
+        self.send_response(405)
+        self.end_headers()
+
+    def log_message(self, *args):  # 静默测试日志
+        pass
+
+
 class UnicomAcceptTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -100,6 +133,16 @@ class UnicomAcceptTest(unittest.TestCase):
         self.servers.append(srv)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         return f"http://127.0.0.1:{srv.server_port}/v1/health"
+
+    def codeg_api(self, payload, code: int = 200):
+        seen: list = []
+        handler = type(
+            "Handler", (_CodegAPI,), {"payload": payload, "code": code, "requests": seen}
+        )
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.servers.append(srv)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return f"http://127.0.0.1:{srv.server_port}", seen
 
     def status(self, checks, name: str) -> str:
         return next(c.status for c in checks if c.name == name)
@@ -248,10 +291,54 @@ class UnicomAcceptTest(unittest.TestCase):
             },
         )
 
-    def test_codeg_installed_version_null_is_unknown(self):
+    def test_codeg_installed_version_null_is_blocked_not_pass(self):
         checks = ua.check_codeg_agents(self.codeg_agents())
-        self.assertEqual(self.status(checks, "installed.codeg-pi-unicom-probe"), ua.UNKNOWN)
-        self.assertEqual(self.status(checks, "installed.codeg-pi-remote"), ua.UNKNOWN)
+        self.assertEqual(self.status(checks, "installed.codeg-pi-unicom-probe"), ua.BLOCKED)
+        self.assertEqual(self.status(checks, "installed.codeg-pi-remote"), ua.BLOCKED)
+        self.assertIn("null", checks[0].detail)
+        self.assertIn("MASK", checks[0].detail.upper())
+
+    def test_codeg_api_readonly_null_blocked(self):
+        url, seen = self.codeg_api(
+            [
+                {"agent_type": "custom:pi-unicom-probe", "installed_version": None},
+                {"agent_type": "custom:pi-remote", "installed_version": None},
+            ]
+        )
+        checks = ua.check_codeg_agents_api(url, token="api-secret")
+        self.assertEqual(self.status(checks, "installed.codeg-pi-unicom-probe"), ua.BLOCKED)
+        self.assertEqual(self.status(checks, "installed.codeg-pi-remote"), ua.BLOCKED)
+        self.assertEqual([row[:2] for row in seen], [("POST", "/api/acp_list_agents")])
+        self.assertEqual(seen[0][2], "Bearer api-secret")
+        self.assertNotIn("api-secret", " ".join(c.detail for c in checks))
+
+    def test_codeg_api_aligned_pass_and_mismatch_blocked(self):
+        url, seen = self.codeg_api(
+            [
+                {"agent_type": "custom:pi-unicom-probe", "installed_version": "0.1.0"},
+                {"agent_type": "custom:pi-remote", "installed_version": "0.1.0"},
+            ]
+        )
+        checks = ua.check_codeg_agents_api(url, token="t", expect="0.1.0")
+        self.assertEqual(self.status(checks, "installed.codeg-pi-unicom-probe"), ua.PASS)
+        bad = ua.check_codeg_agents_api(url, token="t", expect="0.2.0")
+        self.assertEqual(self.status(bad, "installed.codeg-pi-unicom-probe"), ua.BLOCKED)
+        self.assertEqual(len(seen), 2)
+
+    def test_codeg_api_http_error_and_bad_json_blocked(self):
+        url, _ = self.codeg_api({"error": "boom"}, code=500)
+        self.assertEqual(ua.check_codeg_agents_api(url, token="t")[0].status, ua.BLOCKED)
+        url, _ = self.codeg_api("not-a-rows-shape")
+        self.assertEqual(ua.check_codeg_agents_api(url, token="t")[0].status, ua.BLOCKED)
+
+    def test_codeg_api_non_loopback_and_missing_token_blocked(self):
+        non_loopback = ua.check_codeg_agents_api("http://10.0.0.1:3080", token="t")
+        self.assertEqual(non_loopback[0].status, ua.BLOCKED)
+        self.assertIn("loopback", non_loopback[0].detail)
+        url, seen = self.codeg_api([])
+        missing = ua.check_codeg_agents_api(url, token_file=str(self.base / "absent.token"))
+        self.assertEqual(missing[0].status, ua.BLOCKED)
+        self.assertEqual(seen, [])
 
     def test_codeg_installed_version_aligned_pass_and_mismatch_blocked(self):
         path = self.codeg_agents(probe="0.1.0", remote="0.1.0")
@@ -319,6 +406,53 @@ class UnicomAcceptTest(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
         self.assertIn("real_canary=UNKNOWN", proc.stdout)
+
+    def test_cli_codeg_api_real_call_unknown_not_pass(self):
+        url, seen = self.codeg_api(
+            [
+                {"agent_type": "custom:pi-unicom-probe", "installed_version": "0.1.0"},
+                {"agent_type": "custom:pi-remote", "installed_version": "0.1.0"},
+            ]
+        )
+        token = self.write("codeg.token", "cli-secret")
+        proc = self._cli(
+            "--backends", self.backends(),
+            "--token-file", self.token(),
+            "--sched", self.write("s.json", {"routing": {"order": ["colab"]}}),
+            "--probe-spec", self.spec("p.json", ["-backend", "unicom"]),
+            "--remote-spec", self.spec("r.json", ["-backend", "colab"]),
+            "--codeg-api-url", url,
+            "--codeg-token-file", token,
+            "--expect-installed-version", "0.1.0",
+            "--relay-health-url", self.relay({"os": "windows", "ok": True}),
+        )
+        self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+        probe_lines = [
+            line for line in proc.stdout.splitlines() if "installed.codeg-pi-unicom-probe" in line
+        ]
+        self.assertEqual(len(probe_lines), 1, proc.stdout)
+        self.assertIn("PASS", probe_lines[0])
+        self.assertIn("installed_version=0.1.0", probe_lines[0])
+        self.assertIn("real_canary=UNKNOWN", proc.stdout)
+        self.assertNotIn("cli-secret", proc.stdout + proc.stderr)
+        self.assertEqual([row[:2] for row in seen], [("POST", "/api/acp_list_agents")])
+
+    def test_cli_codeg_api_null_is_blocked(self):
+        url, _ = self.codeg_api(
+            [
+                {"agent_type": "custom:pi-unicom-probe", "installed_version": None},
+                {"agent_type": "custom:pi-remote", "installed_version": None},
+            ]
+        )
+        token = self.write("codeg.token", "cli-secret")
+        proc = self._cli(
+            "--codeg-api-url", url,
+            "--codeg-token-file", token,
+        )
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("installed_version=null", proc.stdout)
+        self.assertIn("UNICOM-ACCEPTANCE-BLOCKED", proc.stdout)
+        self.assertNotIn("UNICOM-ACCEPTANCE-PASS", proc.stdout)
 
     def test_cli_pass_only_with_real_marker_evidence(self):
         nginx = self.write(

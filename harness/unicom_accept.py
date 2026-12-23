@@ -34,6 +34,7 @@
       --relay-health-url http://127.0.0.1:19024/v1/health \
       --nginx-site /etc/nginx/sites-enabled/code.stickland.top \
       --codeg-agents codeg-agents.json \
+      --codeg-api-url http://127.0.0.1:3080 --codeg-token-file ~/.codeg/.env \
       --agent-status ~/.local/state/bridge/agent-status.json \
       --expect-installed-version 0.1.0 \
       --evidence /work/unicom-true-canary-<UTC>/evidence.txt
@@ -51,6 +52,7 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import urlsplit
 
 #: 只读别名；第一个是唯一可写规范名。
 UNICOM_ALIASES = ("unicom", "unicom-win", "agent")
@@ -71,6 +73,12 @@ TOKEN_MIN_SIZE = 1
 TOKEN_MAX_SIZE = 8192
 #: 证据文件上限，避免整读大文件。
 EVIDENCE_MAX_BYTES = 256 * 1024
+#: codeg 只读 API：唯一允许的 endpoint。POST 是 codeg 的读动词，绝不写。
+CODEG_READONLY_ENDPOINT = "/api/acp_list_agents"
+#: codeg API 响应上限。
+CODEG_API_MAX_BYTES = 1 << 20
+#: token 只允许发给本机回环，避免把密钥带出机器。
+CODEG_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 #: 明确拒绝的“假证据”标记。
 FAKE_EVIDENCE_MARKERS = ("fixture=1", "fixture: 1", "fixture = 1", "--check-only", "preflight-only")
 
@@ -265,15 +273,9 @@ def _version_text(value: Any) -> str:
 CODEG_CANARY_AGENTS = ("pi-unicom-probe", "pi-remote")
 
 
-def check_codeg_agents(path: str | None, expect: str | None = None) -> list[Check]:
-    """codeg /api/acp_list_agents 只读导出：installed_version 是 server 内存值。"""
-    if not path:
-        return [Check("installed.codeg", UNKNOWN, "not-provided")]
-    p = Path(path).expanduser()
-    doc, err = _load_json(p)
-    if err:
-        return [Check("installed.codeg", BLOCKED, f"{p} {err}")]
-    rows = list(_iter_agent_rows(doc))
+def _check_codeg_agent_rows(rows: Iterable[dict], expect: str | None = None) -> list[Check]:
+    """installed_version 的唯一判定：null 是 MASK/BLOCKED，绝不静默 PASS。"""
+    rows = list(rows)
     out: list[Check] = []
     for target in CODEG_CANARY_AGENTS:
         label = f"installed.codeg-{target}"
@@ -286,8 +288,9 @@ def check_codeg_agents(path: str | None, expect: str | None = None) -> list[Chec
             out.append(
                 Check(
                     label,
-                    UNKNOWN,
-                    "installed_version=null (codeg server memory; UI preflight blocks; bypass=nginx/API)",
+                    BLOCKED,
+                    "installed_version=null MASK (never PASS; codeg server memory; "
+                    "UI preflight blocks; bypass=nginx/API)",
                 )
             )
         elif expect and expect not in versions:
@@ -297,6 +300,130 @@ def check_codeg_agents(path: str | None, expect: str | None = None) -> list[Chec
         else:
             out.append(Check(label, PASS, f"installed_version={','.join(sorted(versions))}"))
     return out
+
+
+def check_codeg_agents(path: str | None, expect: str | None = None) -> list[Check]:
+    """codeg /api/acp_list_agents 只读导出：installed_version 是 server 内存值。"""
+    if not path:
+        return [Check("installed.codeg", UNKNOWN, "not-provided")]
+    p = Path(path).expanduser()
+    doc, err = _load_json(p)
+    if err:
+        return [Check("installed.codeg", BLOCKED, f"{p} {err}")]
+    return _check_codeg_agent_rows(_iter_agent_rows(doc), expect)
+
+
+def _extract_codeg_token(raw: str) -> str:
+    """支持裸 token 或 .env 形态；env 文件里只认 CODEG_TOKEN。"""
+    env_style = False
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("CODEG_TOKEN="):
+            return line.split("=", 1)[1].strip().strip("\"'")
+        if "=" in line:
+            env_style = True
+    if env_style:
+        return ""
+    return raw.strip()
+
+
+def load_codeg_token(token_file: str | None = None) -> tuple[str, str | None]:
+    """读 CODEG_TOKEN：显式文件优先，其次环境变量；错误绝不回显 token。"""
+    if token_file:
+        p = Path(token_file).expanduser()
+        try:
+            raw = p.read_text(encoding="utf-8")
+        except OSError as exc:
+            return "", f"{p} unreadable: {type(exc).__name__}"
+        token = _extract_codeg_token(raw)
+        if not token:
+            return "", f"{p} empty-token"
+        return token, None
+    token = os.environ.get("CODEG_TOKEN", "").strip()
+    if token:
+        return token, None
+    return "", "token-not-provided (--codeg-token-file or CODEG_TOKEN)"
+
+
+def _codeg_endpoint(base: str) -> tuple[str, str | None]:
+    """只接受 origin；token 绝不发给非回环地址。"""
+    raw = (base or "").strip()
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return "", "invalid-url"
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        return "", "invalid-url (need http[s]://host[:port])"
+    if parts.hostname not in CODEG_LOOPBACK_HOSTS:
+        return "", f"non-loopback host={parts.hostname} refused (token stays local)"
+    if parts.username or parts.password or parts.query or parts.fragment:
+        return "", "url-must-not-carry-userinfo/query/fragment"
+    if parts.path not in ("", "/"):
+        return "", "url-must-be-origin (no path)"
+    return raw.rstrip("/") + CODEG_READONLY_ENDPOINT, None
+
+
+def fetch_codeg_agents(
+    url: str, token: str, timeout: float = 5.0
+) -> tuple[Any, str | None]:
+    """codeg API 只读形态：只调 acp_list_agents，不提供任何写接口。"""
+    if not token:
+        return None, "token-missing"
+    endpoint, err = _codeg_endpoint(url)
+    if err:
+        return None, err
+    req = urllib.request.Request(
+        endpoint,
+        data=b"{}",
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + token,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - loopback only
+            code = resp.getcode()
+            body = resp.read(CODEG_API_MAX_BYTES + 1)
+    except urllib.error.HTTPError as exc:
+        return None, f"http-{exc.code}"
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return None, f"unreachable: {type(exc).__name__}"
+    if code != 200:
+        return None, f"http-{code}"
+    if len(body) > CODEG_API_MAX_BYTES:
+        return None, "response-too-large"
+    try:
+        doc = json.loads(body)
+    except ValueError:
+        return None, "body-not-json"
+    if doc is None:
+        return None, "body-null MASK (never PASS)"
+    return doc, None
+
+
+def check_codeg_agents_api(
+    url: str,
+    *,
+    token: str | None = None,
+    token_file: str | None = None,
+    expect: str | None = None,
+    timeout: float = 5.0,
+) -> list[Check]:
+    """与 8243 checker 接线：API 取到的 rows 走同一个 installed_version 判定。"""
+    if not url:
+        return [Check("installed.codeg-api", UNKNOWN, "not-provided")]
+    if token is None:
+        token, token_err = load_codeg_token(token_file)
+        if token_err:
+            return [Check("installed.codeg-api", BLOCKED, token_err)]
+    doc, err = fetch_codeg_agents(url, token, timeout)
+    if err:
+        status = UNKNOWN if err.startswith("unreachable:") else BLOCKED
+        return [Check("installed.codeg-api", status, err)]
+    return _check_codeg_agent_rows(_iter_agent_rows(doc), expect)
 
 
 def check_agent_status(path: str | None, expect: str | None = None) -> list[Check]:
@@ -517,7 +644,21 @@ def evaluate(args: argparse.Namespace) -> list[Check]:
     checks.append(check_sched(args.sched))
     checks.append(check_spec(args.probe_spec, label="probe", expect="unicom"))
     checks.append(check_spec(args.remote_spec, label="remote-pin", expect="colab"))
-    checks.extend(check_codeg_agents(args.codeg_agents, args.expect_installed_version or None))
+    if args.codeg_api_url and args.codeg_agents:
+        checks.append(
+            Check("installed.codeg-source", BLOCKED, "ambiguous file+api; pass exactly one")
+        )
+    elif args.codeg_api_url:
+        checks.extend(
+            check_codeg_agents_api(
+                args.codeg_api_url,
+                token_file=args.codeg_token_file,
+                expect=args.expect_installed_version or None,
+                timeout=args.timeout_s,
+            )
+        )
+    else:
+        checks.extend(check_codeg_agents(args.codeg_agents, args.expect_installed_version or None))
     checks.extend(check_agent_status(args.agent_status, args.expect_installed_version or None))
     checks.append(check_nginx(args.nginx_site))
     checks.append(check_relay_health(args.relay_health_url, timeout=args.timeout_s))
@@ -547,6 +688,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--probe-spec", default="", help="custom-agent-pi-unicom-probe.json")
     ap.add_argument("--remote-spec", default="", help="custom-agent-pi-remote.json")
     ap.add_argument("--codeg-agents", default="", help="codeg /api/acp_list_agents 只读 JSON 导出")
+    ap.add_argument("--codeg-api-url", default="", help="codeg API origin（只调 acp_list_agents，只读）")
+    ap.add_argument("--codeg-token-file", default="", help="CODEG_TOKEN 文件/.env（也读 env；绝不回显）")
     ap.add_argument("--agent-status", default="", help="~/.local/state/bridge/agent-status.json（只读）")
     ap.add_argument("--expect-installed-version", default="", help="期望的 adapter installed_version")
     ap.add_argument("--nginx-site", default="", help="code.stickland.top nginx site")
