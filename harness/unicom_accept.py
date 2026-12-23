@@ -33,6 +33,9 @@
       --remote-spec ~/.local/state/bridge/custom-agent-pi-remote.json \
       --relay-health-url http://127.0.0.1:19024/v1/health \
       --nginx-site /etc/nginx/sites-enabled/code.stickland.top \
+      --codeg-agents codeg-agents.json \
+      --agent-status ~/.local/state/bridge/agent-status.json \
+      --expect-installed-version 0.1.0 \
       --evidence /work/unicom-true-canary-<UTC>/evidence.txt
 """
 
@@ -189,6 +192,162 @@ def check_backends(path: str | None) -> list[Check]:
     else:
         out.append(Check("backends.token-file", PASS, "unicom.token"))
     return out
+
+
+def check_backends_isolation(path: str | None) -> Check:
+    """backends.json 隔离：unicom 不得与其他后端共享端点/token/allowed_roots。"""
+    if not path:
+        return Check("backends.isolation", UNKNOWN, "not-provided")
+    p = Path(path).expanduser()
+    doc, err = _load_json(p)
+    if err:
+        return Check("backends.isolation", BLOCKED, f"{p} {err}")
+    if not isinstance(doc, dict):
+        return Check("backends.isolation", BLOCKED, "top-level-not-object")
+    entries = list(_iter_backends(doc))
+    unicom = [(name, entry) for name, entry in entries if name in UNICOM_ALIASES]
+    if len(unicom) != 1:
+        return Check("backends.isolation", BLOCKED, f"unicom-entry-count={len(unicom)}")
+    name, entry = unicom[0]
+    problems: list[str] = []
+    url = entry.get("url")
+    token_file = entry.get("token_file")
+    for other, other_entry in entries:
+        if other == name:
+            continue
+        if url and other_entry.get("url") == url:
+            problems.append(f"url-shared-with={other}")
+        if token_file and other_entry.get("token_file") == token_file:
+            problems.append(f"token-shared-with={other}")
+    roots = doc.get("allowed_roots")
+    if isinstance(roots, dict):
+        alias_keys = sorted(
+            key for key in roots if key in UNICOM_ALIASES and key != CANONICAL_UNICOM
+        )
+        if alias_keys:
+            problems.append("alias-roots-key=" + ",".join(alias_keys))
+        mine = roots.get(name)
+        if isinstance(mine, list):
+            mine_norm = {_norm_win(item) for item in mine}
+            for other, value in roots.items():
+                if other == name or not isinstance(value, list):
+                    continue
+                if {_norm_win(item) for item in value} == mine_norm:
+                    problems.append(f"allowed-roots-shared-with={other}")
+    if problems:
+        return Check("backends.isolation", BLOCKED, " ".join(problems))
+    return Check("backends.isolation", PASS, f"backend={name} unique url/token/roots")
+
+
+def _iter_agent_rows(doc: Any) -> Iterable[dict]:
+    rows = doc.get("agents") if isinstance(doc, dict) else doc
+    if isinstance(rows, list):
+        for row in rows:
+            if isinstance(row, dict):
+                yield row
+
+
+def _agent_identity(row: dict) -> str:
+    for key in ("agent_type", "registry_id", "name", "id"):
+        value = row.get(key)
+        if isinstance(value, str) and value:
+            return value.removeprefix("custom:")
+    return ""
+
+
+def _version_text(value: Any) -> str:
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+#: canary 相关 agent：probe 走 unicom，remote 仍钉 colab。
+CODEG_CANARY_AGENTS = ("pi-unicom-probe", "pi-remote")
+
+
+def check_codeg_agents(path: str | None, expect: str | None = None) -> list[Check]:
+    """codeg /api/acp_list_agents 只读导出：installed_version 是 server 内存值。"""
+    if not path:
+        return [Check("installed.codeg", UNKNOWN, "not-provided")]
+    p = Path(path).expanduser()
+    doc, err = _load_json(p)
+    if err:
+        return [Check("installed.codeg", BLOCKED, f"{p} {err}")]
+    rows = list(_iter_agent_rows(doc))
+    out: list[Check] = []
+    for target in CODEG_CANARY_AGENTS:
+        label = f"installed.codeg-{target}"
+        matches = [row for row in rows if _agent_identity(row) == target]
+        if not matches:
+            out.append(Check(label, BLOCKED, "agent-missing"))
+            continue
+        versions = {_version_text(row.get("installed_version")) for row in matches}
+        if "" in versions:
+            out.append(
+                Check(
+                    label,
+                    UNKNOWN,
+                    "installed_version=null (codeg server memory; UI preflight blocks; bypass=nginx/API)",
+                )
+            )
+        elif expect and expect not in versions:
+            out.append(
+                Check(label, BLOCKED, f"mismatch got={','.join(sorted(versions))} want={expect}")
+            )
+        else:
+            out.append(Check(label, PASS, f"installed_version={','.join(sorted(versions))}"))
+    return out
+
+
+def check_agent_status(path: str | None, expect: str | None = None) -> list[Check]:
+    """bridge agent-status.json 只读：unicom 远端 adapter 的存在性/版本。"""
+    if not path:
+        return [Check("installed.remote-adapter", UNKNOWN, "not-provided")]
+    p = Path(path).expanduser()
+    doc, err = _load_json(p)
+    if err:
+        return [Check("installed.remote-adapter", BLOCKED, f"{p} {err}")]
+    rows = {_agent_identity(row): row for row in _iter_agent_rows(doc)}
+    probe = rows.get("pi-unicom-probe")
+    if not probe:
+        return [Check("installed.remote-adapter", UNKNOWN, "probe-row-missing")]
+    remote = probe.get("remote")
+    if not isinstance(remote, list) or not remote:
+        return [Check("installed.remote-adapter", UNKNOWN, "no-remote-rows")]
+    unicom = [
+        row
+        for row in remote
+        if isinstance(row, dict) and str(row.get("backend", "")) in UNICOM_ALIASES
+    ]
+    if not unicom:
+        return [Check("installed.remote-adapter", UNKNOWN, "no-unicom-remote-row")]
+    failures = [
+        str(row.get("failure") or row.get("error"))
+        for row in unicom
+        if row.get("failure") or row.get("error")
+    ]
+    if failures:
+        return [
+            Check("installed.remote-adapter", UNKNOWN, "probe-failure=" + ",".join(failures)[:120])
+        ]
+    missing = [str(row.get("backend")) for row in unicom if row.get("exists") is not True]
+    if missing:
+        return [
+            Check("installed.remote-adapter", BLOCKED, "adapter-missing backend=" + ",".join(missing))
+        ]
+    versions = sorted(
+        {_version_text(row.get("version")) for row in unicom if _version_text(row.get("version"))}
+    )
+    if not versions:
+        return [Check("installed.remote-adapter", UNKNOWN, "adapter-version-unrecorded")]
+    if expect and expect not in versions:
+        return [
+            Check("installed.remote-adapter", BLOCKED, f"mismatch got={','.join(versions)} want={expect}")
+        ]
+    backends = ",".join(str(row.get("backend")) for row in unicom)
+    return [
+        Check("installed.remote-adapter", PASS, f"version={','.join(versions)} backend={backends}")
+    ]
 
 
 def check_token_file(path: str | None) -> Check:
@@ -353,10 +512,13 @@ def check_evidence(path: str | None) -> Check:
 def evaluate(args: argparse.Namespace) -> list[Check]:
     checks: list[Check] = []
     checks.extend(check_backends(args.backends))
+    checks.append(check_backends_isolation(args.backends))
     checks.append(check_token_file(args.token_file))
     checks.append(check_sched(args.sched))
     checks.append(check_spec(args.probe_spec, label="probe", expect="unicom"))
     checks.append(check_spec(args.remote_spec, label="remote-pin", expect="colab"))
+    checks.extend(check_codeg_agents(args.codeg_agents, args.expect_installed_version or None))
+    checks.extend(check_agent_status(args.agent_status, args.expect_installed_version or None))
     checks.append(check_nginx(args.nginx_site))
     checks.append(check_relay_health(args.relay_health_url, timeout=args.timeout_s))
     checks.append(check_evidence(args.evidence))
@@ -384,6 +546,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--token-file", default="", help="unicom.token（只 lstat，不读内容）")
     ap.add_argument("--probe-spec", default="", help="custom-agent-pi-unicom-probe.json")
     ap.add_argument("--remote-spec", default="", help="custom-agent-pi-remote.json")
+    ap.add_argument("--codeg-agents", default="", help="codeg /api/acp_list_agents 只读 JSON 导出")
+    ap.add_argument("--agent-status", default="", help="~/.local/state/bridge/agent-status.json（只读）")
+    ap.add_argument("--expect-installed-version", default="", help="期望的 adapter installed_version")
     ap.add_argument("--nginx-site", default="", help="code.stickland.top nginx site")
     ap.add_argument("--relay-health-url", default="", help="unicom relay /v1/health")
     ap.add_argument("--evidence", default="", help="真 canary evidence.txt")
