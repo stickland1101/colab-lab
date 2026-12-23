@@ -260,10 +260,16 @@ def relay_agents_by_pool(groups: Any) -> RelayAttribution:
                 errors.append(f"group[{idx}] agents={raw_agents} 为负，按 0 行处理")
         else:
             rows = list(raw_agents)
-            count = len(rows)
             bad_rows = sum(1 for row in rows if not isinstance(row, (dict, str)))
             if bad_rows:
-                errors.append(f"group[{idx}] 有 {bad_rows} 条非 object agent 行")
+                # 坏行可能是也可能不是一个真 agent；按 len(rows) 计会高估，
+                # 丢掉坏行又会低估。不猜：整个 group 记为未知。
+                unknown += 1
+                errors.append(
+                    f"group[{idx}] 有 {bad_rows} 条非 object/str agent 行：未知，不按行数计"
+                )
+                continue
+            count = len(rows)
 
         try:
             members = _string_list(group.get("members"))
@@ -282,19 +288,21 @@ def relay_agents_by_pool(groups: Any) -> RelayAttribution:
         backend_names = list(backends or [])
         named = bool(member_names or backend_names)
 
+        # 本 group 真正拿到 agent 的池。只有它们能标 observed；仅仅出现在
+        # members/backends 里但一个 agent 都没分到的池是未知，不是 0。
+        touched: set[str] = set()
         attributed = 0
         for name in member_names:
+            if attributed >= count:
+                break
             pool = classify_supply_pool(name)
-            observed.add(pool)
-            if attributed < count:
-                counts[pool] += 1
-                attributed += 1
+            counts[pool] += 1
+            touched.add(pool)
+            attributed += 1
 
         weights: dict[str, int] = defaultdict(int)
         for name in backend_names:
-            pool = classify_supply_pool(name)
-            observed.add(pool)
-            weights[pool] += 1
+            weights[classify_supply_pool(name)] += 1
 
         extra = count - attributed
         if extra > 0:
@@ -306,16 +314,33 @@ def relay_agents_by_pool(groups: Any) -> RelayAttribution:
                 assigned = 0
                 for pool in pools:
                     share = extra * weights[pool] // total_weight
-                    counts[pool] += share
+                    if share:
+                        counts[pool] += share
+                        touched.add(pool)
                     assigned += share
                 for i in range(extra - assigned):
-                    counts[pools[i % len(pools)]] += 1
+                    pool = pools[i % len(pools)]
+                    counts[pool] += 1
+                    touched.add(pool)
             else:
                 counts[POOL_RESIDENT] += extra
-                observed.add(POOL_RESIDENT)
+                touched.add(POOL_RESIDENT)
 
-        if not named and count > 0:
-            observed.add(POOL_RESIDENT)
+        if count == 0 and named:
+            # 显式 0 且指名了池：这是“测到的 0”，与缺字段/坏行不同。
+            touched.update(classify_supply_pool(name) for name in member_names)
+            touched.update(classify_supply_pool(name) for name in backend_names)
+        elif not named and count > 0:
+            touched.add(POOL_RESIDENT)
+
+        named_pools = {classify_supply_pool(name) for name in member_names}
+        named_pools.update(classify_supply_pool(name) for name in backend_names)
+        unassigned = sorted(named_pools - touched)
+        if count > 0 and unassigned:
+            errors.append(
+                f"group[{idx}] 池 {','.join(unassigned)} 未分到 agent：未知，不按 0 计"
+            )
+        observed.update(touched)
 
     known = sorted(observed)
     return RelayAttribution(
