@@ -294,10 +294,12 @@ def clear_registry() -> None:
 
 
 def register_builtins(*, prized_key_file: str = "", ssh_key_path: str = "") -> list[str]:
-    """注册内置 resident providers（懒导入，避免无凭据时 import 即失败）。
+    """注册内置 providers（懒导入，避免无凭据时 import 即失败）。
 
     prized 构造只记录 key 文件路径、不读 key（读在首次 API 调用时），
     所以没有 key 文件时注册本身不报错，只有 provision/balance 会明确失败。
+    instabox 是 Kaggle 模式 leased adapter：无控制器也能注册，但 start/provision
+    会 fail-closed（不伪造真 lane）。
     """
     from ssh_provider import SSHProvider  # noqa: F401  (checked below)
 
@@ -311,6 +313,10 @@ def register_builtins(*, prized_key_file: str = "", ssh_key_path: str = "") -> l
         pass
     register_provider(SSHProvider(default_key_path=ssh_key_path))
     registered.append("ssh")
+    from instabox_provider import InstaBoxProvider
+
+    register_provider(InstaBoxProvider())
+    registered.append("instabox")
     return registered
 
 
