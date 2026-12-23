@@ -383,8 +383,10 @@ def fetch_codeg_agents(
             "Authorization": "Bearer " + token,
         },
     )
+    # 显式禁用代理：token 只能直连本机回环，不能经由 HTTP(S)_PROXY 转发。
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 - loopback only
+        with opener.open(req, timeout=timeout) as resp:
             code = resp.getcode()
             body = resp.read(CODEG_API_MAX_BYTES + 1)
     except urllib.error.HTTPError as exc:
