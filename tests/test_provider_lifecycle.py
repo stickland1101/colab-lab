@@ -357,9 +357,10 @@ def test_registry_builtins():
     prov.clear_registry()
     try:
         names = prov.register_builtins()
-        assert "ssh" in names and "prized" in names
+        assert "ssh" in names and "prized" in names and "instabox" in names
         assert prov.get_provider("ssh").kind == "resident"
         assert prov.get_provider("prized").kind == "resident"
-        assert prov.list_providers() == ["prized", "ssh"]
+        assert prov.get_provider("instabox").kind == "leased"
+        assert prov.list_providers() == ["instabox", "prized", "ssh"]
     finally:
         prov.clear_registry()
