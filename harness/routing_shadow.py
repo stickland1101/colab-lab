@@ -56,7 +56,9 @@ HEALTH_MAX_BYTES = 64 * 1024
 #: 决策日志/切流出口文件权限。
 OUTPUT_MODE = 0o600
 #: 允许的候选来源（其余原样保留但标 UNKNOWN 来源）。
-LEASED_SOURCES = ("colab", "kaggle", "modelscope")
+#: instabox 是 Kaggle 模式的 leased provider（只持 cred:// 引用），与其它
+#: leased 来源同口径参与租约/冷却/relay 稳定性打分；不在此处伪造真 lane。
+LEASED_SOURCES = ("colab", "kaggle", "modelscope", "instabox")
 
 
 # ── 实测输入 ────────────────────────────────────────────────────────────────

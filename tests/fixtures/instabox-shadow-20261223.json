@@ -1,0 +1,17 @@
+{
+  "trace": "instabox-shadow-fixture-20261223",
+  "candidates": [
+    {
+      "name": "instabox-canary",
+      "kind": "instabox",
+      "adapter_fits": true,
+      "wanted": true,
+      "priority": 150
+    },
+    {
+      "name": "local",
+      "kind": "local",
+      "adapter_fits": true
+    }
+  ]
+}
