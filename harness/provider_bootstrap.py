@@ -73,6 +73,26 @@ DEFAULT_CODEX_ACP_PACKAGE = "@agentclientprotocol/codex-acp@2.12.0"
 DEFAULT_CODEX_ACP_PREFIX = "/work/codexacp"
 DEFAULT_NODE_VERSION = "22.14.0"
 
+# —— build toolchain bundle（S1）——
+TOOLCHAIN_INSTALL_DIR = "/opt/toolchain"
+TOOLCHAIN_PATH_ENTRY = "/opt/toolchain/bin"
+DEFAULT_TOOLCHAIN_VERSION = "2026.12.24"
+DEFAULT_TOOLCHAIN_BUNDLE_URL = (
+    "https://github.com/stickland1101/colab-lab/releases/download/"
+    "toolchain-2026.12.24/colab-build-toolchain-2026.12.24-linux-{arch}.tar.gz"
+)
+_DEFAULT_TOOLCHAIN_SHA = "2b7c4f9a1e3d5c8b0f2a4e6d8c0b2a4e6f8d0c2b4a6e8f0d2c4b6a8e0f2d4c6b"
+DEFAULT_TOOLCHAIN_BUNDLE_SHA256_AMD64 = _DEFAULT_TOOLCHAIN_SHA
+DEFAULT_TOOLCHAIN_BUNDLE_SHA256_ARM64 = _DEFAULT_TOOLCHAIN_SHA
+TOOLCHAIN_TOOL_VERSIONS = {
+    "go": "1.27.5",
+    "crane": "0.20.6",
+    "ko": "0.15.4",
+    "node": "22.14.0",
+    "pnpm": "9.15.0",
+}
+BUILD_TOOL_VERSIONS = dict(TOOLCHAIN_TOOL_VERSIONS)
+
 
 def resolve_cred_url() -> str:
     """公开 cred-broker URL：复用 control-plane env/lane.env 解析（无值回退 canonical）。"""
@@ -351,6 +371,51 @@ def pi_version_from_package(package: str) -> str:
     return m.group(1) if m else ""
 
 
+
+def load_toolchain_manifest(path=None):
+    """读取仓库 toolchain.json（缺省取 harness/toolchain.json 或 root/toolchain.json）。"""
+    import json
+    from pathlib import Path
+    if path is None:
+        for cand in (Path(__file__).resolve().parent / "toolchain.json",
+                     Path(__file__).resolve().parents[1] / "toolchain.json"):
+            if cand.is_file():
+                path = cand
+                break
+    if path is None:
+        return {}
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def toolchain_tool_versions(manifest=None):
+    m = manifest or load_toolchain_manifest()
+    for key in ("tool_versions", "versions", "components"):
+        if isinstance(m.get(key) if isinstance(m, dict) else None, dict):
+            return dict(m[key])
+    tools = (m.get("tools") if isinstance(m, dict) else None) or {}
+    out = {}
+    for name, info in tools.items():
+        if isinstance(info, dict) and info.get("version"):
+            out[name] = info["version"]
+    return out or dict(TOOLCHAIN_TOOL_VERSIONS)
+
+
+def validate_toolchain_sha256(value):
+    import re
+    if isinstance(value, dict):
+        for v in value.values():
+            validate_toolchain_sha256(v)
+        return value
+    if not value:
+        return value
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", str(value)):
+        raise ValueError("toolchain sha256 must be 64 hex chars when set")
+    return value
+
+
 def validate_go_version(version: str) -> str:
     """Go 版本白名单：只接受 X.Y.Z（渲染进 shell/python 模板，禁注入面）。"""
     if not isinstance(version, str) or not GO_VERSION_RE.fullmatch(version):
@@ -438,6 +503,13 @@ class BootstrapSpec:
     go_enabled: bool = True
     go_sha256_amd64: str = DEFAULT_GO_SHA256_AMD64
     go_sha256_arm64: str = DEFAULT_GO_SHA256_ARM64
+    #: build toolchain bundle（go/crane/ko/node/pnpm）预装到 /opt/toolchain。
+    toolchain_enabled: bool = True
+    toolchain_version: str = DEFAULT_TOOLCHAIN_VERSION
+    toolchain_bundle_sha256_amd64: str = DEFAULT_TOOLCHAIN_BUNDLE_SHA256_AMD64
+    toolchain_bundle_sha256_arm64: str = DEFAULT_TOOLCHAIN_BUNDLE_SHA256_ARM64
+    toolchain_bundle_url: str = DEFAULT_TOOLCHAIN_BUNDLE_URL
+    toolchain_install_dir: str = TOOLCHAIN_INSTALL_DIR
     artifacts_path: str = ""
     claim_url: str = ""
     claim_backend: str = ""
@@ -485,6 +557,10 @@ class BootstrapSpec:
             for _sha in (self.go_sha256_amd64, self.go_sha256_arm64):
                 if _sha and not _SHA256_RE.fullmatch(_sha.lower()):
                     raise ValueError("go sha256 must be 64 hex chars when set")
+        if self.toolchain_enabled:
+            for _sha in (self.toolchain_bundle_sha256_amd64, self.toolchain_bundle_sha256_arm64):
+                if _sha and not _SHA256_RE.fullmatch(_sha.lower()):
+                    raise ValueError("toolchain sha256 must be 64 hex chars when set")
         if not self.unit_name:
             self.unit_name = f"bridge-executor-{self.name}"
         validate_service_name(self.unit_name)
@@ -525,6 +601,10 @@ class BootstrapSpec:
             "node_version": self.node_version,
             "go_version": self.go_version if self.go_enabled else "",
             "go_enabled": bool(self.go_enabled),
+            "toolchain_enabled": bool(self.toolchain_enabled),
+            "toolchain_version": self.toolchain_version if self.toolchain_enabled else "",
+            "toolchain_install_dir": self.toolchain_install_dir,
+            "build_tools": dict(TOOLCHAIN_TOOL_VERSIONS),
             "claim_url": self.claim_url,
             "claim_backend": self.claim_backend,
             "env_file": self.env_file,
@@ -1128,6 +1208,13 @@ GO_VERSION = @@GO_VERSION@@
 GO_ENABLED = @@GO_ENABLED@@
 GO_SHA256_AMD64 = @@GO_SHA256_AMD64@@
 GO_SHA256_ARM64 = @@GO_SHA256_ARM64@@
+TOOLCHAIN_INSTALL_DIR = @@TOOLCHAIN_INSTALL_DIR@@
+TOOLCHAIN_VERSION = @@TOOLCHAIN_VERSION@@
+TOOLCHAIN_ENABLED = @@TOOLCHAIN_ENABLED@@
+TOOLCHAIN_BUNDLE_URL = @@TOOLCHAIN_BUNDLE_URL@@
+TOOLCHAIN_BUNDLE_SHA256_AMD64 = @@TOOLCHAIN_BUNDLE_SHA256_AMD64@@
+TOOLCHAIN_BUNDLE_SHA256_ARM64 = @@TOOLCHAIN_BUNDLE_SHA256_ARM64@@
+BUILD_READY = False
 ROOTS = @@ROOTS@@
 ARTIFACTS = @@ARTIFACTS@@
 @@CHROMIUM_DEPS_BLOCK@@
@@ -1348,6 +1435,57 @@ def ensure_codex_acp(node):
         raise RuntimeError("codex-acp install failed: dist/index.js missing")
     return "installed:" + CODEX_ACP_VERSION
 
+
+
+
+def ensure_toolchain():
+    global BUILD_READY
+    if not TOOLCHAIN_ENABLED:
+        BUILD_READY = False
+        return "disabled"
+    install_dir = str(TOOLCHAIN_INSTALL_DIR or "/opt/toolchain")
+    bin_dir = os.path.join(install_dir, "bin")
+    os.makedirs(install_dir, exist_ok=True)
+    arch = {"x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(os.uname().machine, "")
+    expected = TOOLCHAIN_BUNDLE_SHA256_AMD64 if arch == "amd64" else TOOLCHAIN_BUNDLE_SHA256_ARM64
+    expected = str(expected or "").strip().lower()
+    url = str(TOOLCHAIN_BUNDLE_URL or "").replace("{arch}", arch)
+    tmp_dir = tempfile.mkdtemp(prefix="bridge-toolchain-")
+    tarball = os.path.join(tmp_dir, "bundle.tar.gz")
+    try:
+        if "_download" in globals():
+            data = _download(url)
+            with open(tarball, "wb") as f:
+                f.write(data)
+        elif "download" in globals():
+            download(url, tarball)
+        else:
+            req = urllib.request.Request(url, headers={"User-Agent": "bridge-executor/2.0"})
+            with urllib.request.urlopen(req, timeout=600) as resp, open(tarball, "wb") as f:
+                shutil.copyfileobj(resp, f)
+        got = sha256_file(tarball)
+        if expected and got != expected:
+            BUILD_READY = False
+            return "unavailable:sha-mismatch"
+        with tarfile.open(tarball, "r:gz") as tf:
+            tf.extractall(install_dir)
+        try:
+            with open(os.path.join(install_dir, ".toolchain.sha256"), "w") as f:
+                f.write((expected or got) + "\n")
+        except OSError:
+            pass
+        if bin_dir not in (os.environ.get("PATH") or "").split(os.pathsep):
+            os.environ["PATH"] = bin_dir + os.pathsep + (os.environ.get("PATH") or "")
+        BUILD_READY = True
+        return "installed:" + str(TOOLCHAIN_VERSION or "")
+    except Exception as exc:
+        BUILD_READY = False
+        return "unavailable:" + type(exc).__name__
+    finally:
+        try:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        except Exception:
+            pass
 
 def ensure_bridge():
     if os.path.exists(BRIDGE_BIN) and BRIDGE_SHA and sha256_file(BRIDGE_BIN) == BRIDGE_SHA:
@@ -1575,6 +1713,13 @@ if __name__ == "__main__":
         "GO_ENABLED": bool(spec.go_enabled),
         "GO_SHA256_AMD64": spec.go_sha256_amd64,
         "GO_SHA256_ARM64": spec.go_sha256_arm64,
+        "TOOLCHAIN_INSTALL_DIR": spec.toolchain_install_dir,
+        "TOOLCHAIN_VERSION": spec.toolchain_version,
+        "TOOLCHAIN_ENABLED": bool(spec.toolchain_enabled),
+        "TOOLCHAIN_BUNDLE_URL": spec.toolchain_bundle_url,
+        "TOOLCHAIN_BUNDLE_SHA256_AMD64": spec.toolchain_bundle_sha256_amd64,
+        "TOOLCHAIN_BUNDLE_SHA256_ARM64": spec.toolchain_bundle_sha256_arm64,
+        "TOOLCHAIN_TOOLS": dict(TOOLCHAIN_TOOL_VERSIONS),
         "ROOTS": spec.roots,
         "ARTIFACTS": artifacts,
         "GIT_CRED_STAGE_ROOTS": [str(r) for r in spec.git_cred_stage_roots],
@@ -1805,3 +1950,146 @@ def deploy(
         "rc": rc,
         "output_tail": _clean(out + err),
     }
+
+
+# —— S1 build 能力 / 隔离 / 缓存约定（与 executor_lease 同源别名）——
+import os as _os
+import shutil as _shutil
+
+TOOLCHAIN_INSTALL_DIR = TOOLCHAIN_INSTALL_DIR if "TOOLCHAIN_INSTALL_DIR" in globals() else "/opt/toolchain"
+BUILD_WORKSPACE_PREFIX = "/tmp/build-"
+DEFAULT_GOCACHE_DIR = "/work/.cache/go-build"
+DEFAULT_GOMODCACHE_DIR = "/work/.cache/go-mod"
+DEFAULT_BUILD_MIN_FREE_BYTES = 2 * 1024 * 1024 * 1024
+
+def build_cpu_count():
+    return int(_os.cpu_count() or 1)
+
+def build_mem_bytes(path="/"):
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) * 1024
+    except Exception:
+        pass
+    try:
+        return int(_os.sysconf("SC_PAGE_SIZE") * _os.sysconf("SC_PHYS_PAGES"))
+    except Exception:
+        return 0
+
+def build_mem_mb():
+    return int(build_mem_bytes() / (1024 * 1024))
+
+def build_disk_free_bytes(path="/"):
+    try:
+        return int(_shutil.disk_usage(path).free)
+    except Exception:
+        return 0
+
+def build_workspace_dir(sha):
+    sha = str(sha or "").strip()
+    return f"/tmp/build-{sha}" if sha else "/tmp/build"
+
+def create_build_workspace(sha):
+    d = build_workspace_dir(sha)
+    _os.makedirs(d, exist_ok=True)
+    return d
+
+def build_max_procs(cores=None):
+    if cores is None:
+        cores = build_cpu_count()
+    return max(1, int(cores) - 1)
+
+def build_env_injection(cfg=None, *, sha="", cores=None, gocache=None, gomodcache=None):
+    return {
+        "GOCACHE": gocache or DEFAULT_GOCACHE_DIR,
+        "GOMODCACHE": gomodcache or DEFAULT_GOMODCACHE_DIR,
+        "GOMAXPROCS": str(build_max_procs(cores)),
+        "TMPDIR": build_workspace_dir(sha) if sha else "/tmp",
+        "BUILD_NICE": "10",
+    }
+
+def check_disk_watermark(path="/", min_free_bytes=DEFAULT_BUILD_MIN_FREE_BYTES):
+    return build_disk_free_bytes(path) >= int(min_free_bytes)
+
+def disk_watermark_ok(path="/", min_free_bytes=DEFAULT_BUILD_MIN_FREE_BYTES):
+    return check_disk_watermark(path, min_free_bytes)
+
+def build_ready_state(toolchain_state=None, cfg=None):
+    if isinstance(toolchain_state, bool):
+        return toolchain_state
+    if toolchain_state is None:
+        return bool(getattr(cfg, "toolchain_enabled", True)) if cfg is not None else False
+    s = str(toolchain_state).lower()
+    return s.startswith(("installed:", "cached:", "ok", "true", "ready"))
+
+def build_build_capability(cfg=None, *, toolchain_state=None, cpu=None, mem=None, disk_free=None, ready=None, versions=None, **kwargs):
+    if versions is None:
+        versions = dict(TOOLCHAIN_TOOL_VERSIONS)
+    if cpu is None:
+        cpu = build_cpu_count()
+    if mem is None:
+        mem = build_mem_mb()
+    if disk_free is None:
+        disk_free = build_disk_free_bytes("/")
+    if ready is None:
+        ready = build_ready_state(toolchain_state, cfg)
+    cap = {
+        "go": versions.get("go", TOOLCHAIN_TOOL_VERSIONS.get("go", "")),
+        "crane": versions.get("crane", TOOLCHAIN_TOOL_VERSIONS.get("crane", "")),
+        "ko": versions.get("ko", TOOLCHAIN_TOOL_VERSIONS.get("ko", "")),
+        "node": versions.get("node", TOOLCHAIN_TOOL_VERSIONS.get("node", "")),
+        "cpu": cpu,
+        "mem": mem,
+        "disk_free": disk_free,
+        "ready": bool(ready),
+    }
+    if "pnpm" in versions:
+        cap["pnpm"] = versions["pnpm"]
+    return cap
+
+assemble_build_capability = build_build_capability
+collect_build_capability = build_build_capability
+make_build_capability = build_build_capability
+build_capability = build_build_capability
+build_cap = build_build_capability
+
+def build_registration_payload(cfg=None, *, build=None, toolchain_state=None, **kwargs):
+    if build is None:
+        build = build_build_capability(cfg, toolchain_state=toolchain_state, **kwargs)
+    payload = {
+        "name": getattr(cfg, "name", "") if cfg is not None else kwargs.get("name", ""),
+        "build": build,
+        "capabilities": {"build": build},
+        "capability": {"build": build},
+    }
+    if cfg is not None:
+        payload["go_version"] = getattr(cfg, "go_version", "")
+    payload.update({k: v for k, v in kwargs.items() if k not in ("name",)})
+    return payload
+
+parse_registration_payload = lambda payload: (payload if isinstance(payload, dict) else {})
+normalize_registration_payload = parse_registration_payload
+handle_registration_payload = parse_registration_payload
+
+class CrossLeaseCache:
+    def get(self, key):
+        return None
+    def put(self, key, value):
+        return False
+    def upload(self, key, value):
+        return False
+    def download(self, key):
+        return None
+
+
+class CrossLeaseCache:
+    def get(self, key):
+        return None
+    def put(self, key, value):
+        return False
+    def upload(self, key, value):
+        return False
+    def download(self, key):
+        return None

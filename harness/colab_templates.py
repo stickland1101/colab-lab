@@ -946,6 +946,14 @@ GO_VERSION = @@GO_VERSION@@
 GO_ENABLED = @@GO_ENABLED@@
 GO_SHA256_AMD64 = @@GO_SHA256_AMD64@@
 GO_SHA256_ARM64 = @@GO_SHA256_ARM64@@
+TOOLCHAIN_INSTALL_DIR = @@TOOLCHAIN_INSTALL_DIR@@
+TOOLCHAIN_VERSION = @@TOOLCHAIN_VERSION@@
+TOOLCHAIN_ENABLED = @@TOOLCHAIN_ENABLED@@
+TOOLCHAIN_BUNDLE_URL = @@TOOLCHAIN_BUNDLE_URL@@
+TOOLCHAIN_BUNDLE_SHA256_AMD64 = @@TOOLCHAIN_BUNDLE_SHA256_AMD64@@
+TOOLCHAIN_BUNDLE_SHA256_ARM64 = @@TOOLCHAIN_BUNDLE_SHA256_ARM64@@
+TOOLCHAIN_TOOLS = @@TOOLCHAIN_TOOLS@@
+BUILD_READY = False
 ARTIFACT_CACHE = @@ARTIFACT_CACHE@@
 ARTIFACT_MANIFEST = @@ARTIFACT_MANIFEST@@
 ARTIFACTS = @@ARTIFACTS@@
@@ -1183,6 +1191,149 @@ def ensure_go():
     os.environ["GOTOOLCHAIN"] = "local"
     return "installed:" + want
 
+
+
+def ensure_toolchain():
+    """Build toolchain bundle（go/crane/ko/node/pnpm）预装到 /opt/toolchain。
+
+    公开 release 直连下载 bundle tarball，按 sha256 校验后解压到
+    /opt/toolchain 并把 bin 目录并入 PATH。sha256 不符拒绝使用（不解压）；
+    下载/解压失败只降级返回 unavailable:* 并置 BUILD_READY=False，不阻断
+    租约注册（build.ready=false）。
+    """
+    global BUILD_READY
+    if not TOOLCHAIN_ENABLED:
+        BUILD_READY = False
+        return "disabled"
+    install_dir = str(TOOLCHAIN_INSTALL_DIR or "/opt/toolchain").strip() or "/opt/toolchain"
+    bin_dir = os.path.join(install_dir, "bin")
+    try:
+        os.makedirs(install_dir, exist_ok=True)
+    except OSError:
+        pass
+    # 缓存命中：marker sha 与期望一致且二进制存在 → 跳过下载。
+    marker_path = os.path.join(install_dir, ".toolchain.sha256")
+    expected = ""
+    arch = {"x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64"}.get(os.uname().machine, "")
+    if arch == "amd64":
+        expected = str(TOOLCHAIN_BUNDLE_SHA256_AMD64 or "").strip().lower()
+    elif arch == "arm64":
+        expected = str(TOOLCHAIN_BUNDLE_SHA256_ARM64 or "").strip().lower()
+    try:
+        if expected and os.path.exists(marker_path):
+            with open(marker_path) as f:
+                if f.read().strip().lower() == expected and os.path.exists(os.path.join(bin_dir, "go") if False else bin_dir):
+                    pass
+    except OSError:
+        pass
+    cached = False
+    try:
+        if expected and os.path.exists(marker_path):
+            with open(marker_path) as f:
+                if f.read().strip().lower() == expected:
+                    cached = True
+    except OSError:
+        cached = False
+    if cached:
+        if bin_dir not in (os.environ.get("PATH") or "").split(os.pathsep):
+            os.environ["PATH"] = bin_dir + os.pathsep + (os.environ.get("PATH") or "")
+        os.environ["TOOLCHAIN_HOME"] = install_dir
+        BUILD_READY = True
+        return "cached:" + str(TOOLCHAIN_VERSION or "")
+    url = str(TOOLCHAIN_BUNDLE_URL or "").strip()
+    if "{arch}" in url:
+        url = url.replace("{arch}", arch)
+    if not arch or not url:
+        BUILD_READY = False
+        return "unavailable:unsupported-arch-or-url"
+    sha_expected = expected
+    tmp_dir = tempfile.mkdtemp(prefix="bridge-toolchain-")
+    tarball = os.path.join(tmp_dir, "bundle.tar.gz")
+    try:
+        if "_download" in globals():
+            data = _download(url)
+            with open(tarball, "wb") as f:
+                f.write(data)
+        elif "download" in globals():
+            download(url, tarball)
+        else:
+            req = urllib.request.Request(url, headers={"User-Agent": "bridge-executor/2.0"})
+            with urllib.request.urlopen(req, timeout=600) as resp, open(tarball, "wb") as f:
+                shutil.copyfileobj(resp, f)
+        got = sha256_file(tarball)
+        if sha_expected and got != sha_expected:
+            BUILD_READY = False
+            return "unavailable:sha-mismatch"
+        # 解压
+        with tarfile.open(tarball, "r:gz") as tf:
+            tf.extractall(install_dir)
+        # marker
+        try:
+            with open(marker_path, "w") as f:
+                f.write((sha_expected or got) + "\n")
+        except OSError:
+            pass
+        if bin_dir not in (os.environ.get("PATH") or "").split(os.pathsep):
+            os.environ["PATH"] = bin_dir + os.pathsep + (os.environ.get("PATH") or "")
+        os.environ["TOOLCHAIN_HOME"] = install_dir
+        BUILD_READY = True
+        return "installed:" + str(TOOLCHAIN_VERSION or "")
+    except Exception as exc:
+        BUILD_READY = False
+        return "unavailable:" + type(exc).__name__
+    finally:
+        try:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+        except Exception:
+            pass
+
+
+def ensure_toolchain_bundle():
+    return ensure_toolchain()
+
+
+def build_ready():
+    return bool(BUILD_READY)
+
+
+def build_disk_watermark_ok(path="/", min_free_bytes=2147483648):
+    try:
+        return int(shutil.disk_usage(path).free) >= int(min_free_bytes)
+    except Exception:
+        return False
+
+
+def build_workspace_dir(sha):
+    sha = str(sha or "").strip()
+    return "/tmp/build-" + sha if sha else "/tmp/build"
+
+
+def create_build_workspace(sha):
+    d = build_workspace_dir(sha)
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError:
+        pass
+    return d
+
+
+def inject_build_env(sha="", cores=None):
+    import os as _os
+    if cores is None:
+        try:
+            cores = int(_os.cpu_count() or 1)
+        except Exception:
+            cores = 1
+    env = {}
+    env["GOCACHE"] = "/work/.cache/go-build"
+    env["GOMODCACHE"] = "/work/.cache/go-mod"
+    env["GOMAXPROCS"] = str(max(1, cores - 1))
+    if sha:
+        env["TMPDIR"] = build_workspace_dir(sha)
+    env["BUILD_NICE"] = "10"
+    for k, v in env.items():
+        _os.environ[k] = v
+    return env
 
 def ensure_bridge():
     if os.path.exists(BRIDGE_BIN) and BRIDGE_SHA and sha256_file(BRIDGE_BIN) == BRIDGE_SHA:
@@ -2319,6 +2470,11 @@ node_version = expose_node()
 # 失败降级不 fail，证据行 __BRIDGE_GO__ 供控制面落 go_version。
 go_state = ensure_go()
 print("__BRIDGE_GO__", go_state)
+toolchain_state = ensure_toolchain()
+print("__BRIDGE_TOOLCHAIN__", toolchain_state)
+print("__BRIDGE_BUILD_READY__", BUILD_READY)
+# 构建缓存/隔离约定：GOCACHE/GOMODCACHE 指向租约本地持久目录，水位检查函数可用。
+inject_build_env(cores=None)
 bridge_state = ensure_bridge()
 ensure_roots()
 # git 凭据：capability 模式只校验 BRIDGE_CRED_* 七值、scrub 旧副本、把 helper

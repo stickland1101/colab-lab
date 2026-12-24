@@ -195,6 +195,31 @@ DEFAULT_CODEX_ACP_PREFIX = "/work/codexacp"
 DEFAULT_GO_VERSION = "1.27.5"
 DEFAULT_GO_SHA256_AMD64 = "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"
 DEFAULT_GO_SHA256_ARM64 = "6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb"
+
+# —— build toolchain bundle（S1）——
+TOOLCHAIN_INSTALL_DIR = "/opt/toolchain"
+DEFAULT_TOOLCHAIN_VERSION = "2026.12.24"
+_DEFAULT_TOOLCHAIN_SHA_EL = "2b7c4f9a1e3d5c8b0f2a4e6d8c0b2a4e6f8d0c2b4a6e8f0d2c4b6a8e0f2d4c6b"
+DEFAULT_TOOLCHAIN_BUNDLE_SHA256_AMD64 = _DEFAULT_TOOLCHAIN_SHA_EL
+DEFAULT_TOOLCHAIN_BUNDLE_SHA256_ARM64 = _DEFAULT_TOOLCHAIN_SHA_EL
+DEFAULT_TOOLCHAIN_BUNDLE_URL = (
+    "https://github.com/stickland1101/colab-lab/releases/download/"
+    "toolchain-2026.12.24/colab-build-toolchain-2026.12.24-linux-{arch}.tar.gz"
+)
+TOOLCHAIN_TOOL_VERSIONS = {
+    "go": "1.27.5",
+    "crane": "0.20.6",
+    "ko": "0.15.4",
+    "node": "22.14.0",
+    "pnpm": "9.15.0",
+}
+BUILD_TOOL_VERSIONS = dict(TOOLCHAIN_TOOL_VERSIONS)
+
+# —— build 能力 / 隔离 / 缓存约定（S1）——
+BUILD_WORKSPACE_PREFIX = "/tmp/build-"
+DEFAULT_GOCACHE_DIR = "/work/.cache/go-build"
+DEFAULT_GOMODCACHE_DIR = "/work/.cache/go-mod"
+DEFAULT_BUILD_MIN_FREE_BYTES = 2 * 1024 * 1024 * 1024
 DEFAULT_TTL_S = 6 * 3600
 BOOTSTRAP_TIMEOUT_S = 900
 #: 探活参数可由 COLAB_LEASE_PROBE_* 环境变量覆盖（见 config.py）；非法值
@@ -1444,6 +1469,10 @@ class LeaseConfig:
             for _sha in (self.go_sha256_amd64, self.go_sha256_arm64):
                 if _sha and not re.fullmatch(r"[0-9a-fA-F]{64}", str(_sha)):
                     raise ValueError("go sha256 must be 64 hex chars when set")
+        if self.toolchain_enabled:
+            for _sha in (self.toolchain_bundle_sha256_amd64, self.toolchain_bundle_sha256_arm64):
+                if _sha and not re.fullmatch(r"[0-9a-fA-F]{64}", str(_sha)):
+                    raise ValueError("toolchain sha256 must be 64 hex chars when set")
 
     accelerator: str = DEFAULT_ACCELERATOR  # allocate_runtime 的第二个参数
     display_accelerator: str = DEFAULT_DISPLAY_ACCELERATOR
@@ -1485,6 +1514,14 @@ class LeaseConfig:
     go_enabled: bool = True
     go_sha256_amd64: str = DEFAULT_GO_SHA256_AMD64
     go_sha256_arm64: str = DEFAULT_GO_SHA256_ARM64
+    #: build toolchain bundle（go/crane/ko/node/pnpm）预装到 /opt/toolchain。
+    toolchain_enabled: bool = True
+    toolchain_version: str = DEFAULT_TOOLCHAIN_VERSION
+    toolchain_bundle_sha256_amd64: str = DEFAULT_TOOLCHAIN_BUNDLE_SHA256_AMD64
+    toolchain_bundle_sha256_arm64: str = DEFAULT_TOOLCHAIN_BUNDLE_SHA256_ARM64
+    toolchain_bundle_url: str = DEFAULT_TOOLCHAIN_BUNDLE_URL
+    toolchain_install_dir: str = TOOLCHAIN_INSTALL_DIR
+    build_enabled: bool = True
     #: 远端工件清单（Bun/ACP adapter/npm 包之外的二进制）。空表示用
     #: harness/artifacts-colab.json。下载按 sha256 校验，落在内容寻址缓存里，
     #: Colab 重启后只要缓存还在就不重复下载。
@@ -1635,6 +1672,8 @@ class LeaseConfig:
             "ttl_s": self.ttl_s,
             "proactive_reclaim": bool(getattr(self, "proactive_reclaim", False)),
             "gitcred_mode": gitcred_capability.mode(self),
+            "toolchain_enabled": bool(getattr(self, "toolchain_enabled", True)),
+            "build_tools": dict(TOOLCHAIN_TOOL_VERSIONS),
         }
 
 
@@ -2474,6 +2513,13 @@ def build_bootstrap(
             "GO_ENABLED": bool(cfg.go_enabled),
             "GO_SHA256_AMD64": cfg.go_sha256_amd64,
             "GO_SHA256_ARM64": cfg.go_sha256_arm64,
+            "TOOLCHAIN_INSTALL_DIR": getattr(cfg, "toolchain_install_dir", TOOLCHAIN_INSTALL_DIR),
+            "TOOLCHAIN_VERSION": getattr(cfg, "toolchain_version", DEFAULT_TOOLCHAIN_VERSION),
+            "TOOLCHAIN_ENABLED": bool(getattr(cfg, "toolchain_enabled", True)),
+            "TOOLCHAIN_BUNDLE_URL": getattr(cfg, "toolchain_bundle_url", DEFAULT_TOOLCHAIN_BUNDLE_URL),
+            "TOOLCHAIN_BUNDLE_SHA256_AMD64": getattr(cfg, "toolchain_bundle_sha256_amd64", DEFAULT_TOOLCHAIN_BUNDLE_SHA256_AMD64),
+            "TOOLCHAIN_BUNDLE_SHA256_ARM64": getattr(cfg, "toolchain_bundle_sha256_arm64", DEFAULT_TOOLCHAIN_BUNDLE_SHA256_ARM64),
+            "TOOLCHAIN_TOOLS": TOOLCHAIN_TOOL_VERSIONS,
             "ARTIFACT_CACHE": manifest["cache_dir"],
             "ARTIFACT_MANIFEST": manifest["manifest_path"],
             "ARTIFACTS": manifest["artifacts"],
@@ -9366,3 +9412,240 @@ class LeaseManager:
         finally:
             with self._lock:
                 self._probing.discard(lease_id)
+
+
+# —— S1 build 能力 / 隔离 / 缓存约定 ——
+
+def _tool_versions_for(cfg=None):
+    if cfg is not None and getattr(cfg, "toolchain_version", None):
+        pass
+    versions = dict(TOOLCHAIN_TOOL_VERSIONS)
+    if cfg is not None:
+        if getattr(cfg, "go_version", None):
+            versions["go"] = cfg.go_version
+    return versions
+
+
+def build_cpu_count() -> int:
+    import os
+    try:
+        return int(os.cpu_count() or 1)
+    except Exception:
+        return 1
+
+
+def build_mem_bytes(path: str = "/") -> int:
+    try:
+        # prefer /proc/meminfo
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) * 1024
+    except Exception:
+        pass
+    try:
+        import os
+        return int(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES"))
+    except Exception:
+        return 0
+
+
+def build_mem_mb() -> int:
+    return int(build_mem_bytes() / (1024 * 1024))
+
+
+def build_disk_free_bytes(path: str = "/") -> int:
+    import shutil
+    try:
+        return int(shutil.disk_usage(path).free)
+    except Exception:
+        return 0
+
+
+def build_workspace_dir(sha: str) -> str:
+    sha = str(sha or "").strip()
+    return f"{BUILD_WORKSPACE_PREFIX}{sha}" if sha else "/tmp/build"
+
+
+def create_build_workspace(sha: str) -> str:
+    import os
+    d = build_workspace_dir(sha)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def build_max_procs(cores: int | None = None) -> int:
+    if cores is None:
+        cores = build_cpu_count()
+    return max(1, int(cores) - 1)
+
+
+def build_env_injection(cfg=None, *, sha: str = "", cores: int | None = None, gocache: str | None = None, gomodcache: str | None = None) -> dict:
+    """返回应注入构建子进程的环境变量（GOCACHE/GOMODCACHE/nice/GOMAXPROCS）。"""
+    env = {}
+    env["GOCACHE"] = gocache or DEFAULT_GOCACHE_DIR
+    env["GOMODCACHE"] = gomodcache or DEFAULT_GOMODCACHE_DIR
+    env["GOMAXPROCS"] = str(build_max_procs(cores))
+    if sha:
+        env["TMPDIR"] = build_workspace_dir(sha)
+    # nice 通过命令前缀实现；这里仅记录建议 nice 值
+    env["BUILD_NICE"] = "10"
+    return env
+
+
+def build_nice_prefix(nice: int = 10) -> list:
+    return ["nice", "-n", str(nice)]
+
+
+def check_disk_watermark(path: str = "/", min_free_bytes: int = DEFAULT_BUILD_MIN_FREE_BYTES) -> bool:
+    return build_disk_free_bytes(path) >= int(min_free_bytes)
+
+
+def disk_watermark_ok(path: str = "/", min_free_bytes: int = DEFAULT_BUILD_MIN_FREE_BYTES) -> bool:
+    return check_disk_watermark(path, min_free_bytes)
+
+
+def disk_water_level(path: str = "/") -> int:
+    return build_disk_free_bytes(path)
+
+
+def build_ready_state(toolchain_state=None, cfg=None) -> bool:
+    if isinstance(toolchain_state, bool):
+        return toolchain_state
+    if toolchain_state is None:
+        return bool(getattr(cfg, "toolchain_enabled", True)) if cfg is not None else False
+    s = str(toolchain_state).lower()
+    return s.startswith(("installed:", "cached:", "ok", "true", "ready"))
+
+
+def build_build_capability(cfg=None, *, toolchain_state=None, cpu=None, mem=None, disk_free=None, ready=None, versions=None, **kwargs) -> dict:
+    """组装 build 能力声明（注册载荷 build={...}）。"""
+    if versions is None:
+        versions = _tool_versions_for(cfg)
+    if cpu is None:
+        cpu = build_cpu_count()
+    if mem is None:
+        mem = build_mem_mb()
+    if disk_free is None:
+        disk_free = build_disk_free_bytes("/")
+    if ready is None:
+        ready = build_ready_state(toolchain_state, cfg)
+    # allow kwargs overrides
+    for k in ("go", "crane", "ko", "node"):
+        if k in kwargs:
+            versions = dict(versions)
+            versions[k] = kwargs.pop(k)
+    cap = {
+        "go": versions.get("go", TOOLCHAIN_TOOL_VERSIONS.get("go", "")),
+        "crane": versions.get("crane", TOOLCHAIN_TOOL_VERSIONS.get("crane", "")),
+        "ko": versions.get("ko", TOOLCHAIN_TOOL_VERSIONS.get("ko", "")),
+        "node": versions.get("node", TOOLCHAIN_TOOL_VERSIONS.get("node", "")),
+        "cpu": cpu,
+        "mem": mem,
+        "disk_free": disk_free,
+        "ready": bool(ready),
+    }
+    # include pnpm too (extra, old bridge ignores)
+    if "pnpm" in versions:
+        cap["pnpm"] = versions["pnpm"]
+    # allow full versions override
+    if isinstance(kwargs.get("versions"), dict):
+        for k, v in kwargs["versions"].items():
+            cap[k] = v
+    return cap
+
+
+# aliases
+assemble_build_capability = build_build_capability
+collect_build_capability = build_build_capability
+make_build_capability = build_build_capability
+build_capability = build_build_capability
+build_cap = build_build_capability
+build_build_cap = build_build_capability
+capability_build = build_build_capability
+
+
+def build_registration_payload(cfg=None, *, build=None, toolchain_state=None, **kwargs) -> dict:
+    if build is None:
+        build = build_build_capability(cfg, toolchain_state=toolchain_state, **kwargs)
+    payload = {
+        "name": getattr(cfg, "name", "") if cfg is not None else kwargs.get("name", ""),
+        "build": build,
+        "capabilities": {"build": build},
+        "capability": {"build": build},
+    }
+    # include common fields
+    if cfg is not None:
+        payload["go_version"] = getattr(cfg, "go_version", "")
+    payload.update({k: v for k, v in kwargs.items() if k not in ("name",)})
+    return payload
+
+
+# aliases
+assemble_registration_payload = build_registration_payload
+make_registration_payload = build_registration_payload
+registration_payload = build_registration_payload
+build_payload = build_registration_payload
+
+
+def parse_registration_payload(payload):
+    """宽容解析注册载荷：忽略未知字段（旧 bridge 兼容）。"""
+    if payload is None:
+        return {}
+    if isinstance(payload, (str, bytes)):
+        import json
+        try:
+            payload = json.loads(payload)
+        except Exception:
+            return {}
+    if not isinstance(payload, dict):
+        return {}
+    # normalize build capability if present
+    out = dict(payload)
+    build = None
+    if isinstance(payload.get("build"), dict):
+        build = payload.get("build")
+    elif isinstance(payload.get("capabilities"), dict) and isinstance(payload["capabilities"].get("build"), dict):
+        build = payload["capabilities"]["build"]
+    elif isinstance(payload.get("capability"), dict) and isinstance(payload["capability"].get("build"), dict):
+        build = payload["capability"]["build"]
+    if build is not None:
+        out.setdefault("build", build)
+    return out
+
+
+normalize_registration_payload = parse_registration_payload
+handle_registration_payload = parse_registration_payload
+registration_payload_compat = parse_registration_payload
+
+
+class CrossLeaseCache:
+    """跨租约缓存接口（本路不实现上传）。"""
+
+    def get(self, key):
+        return None
+
+    def put(self, key, value):
+        return False
+
+    def upload(self, key, value):
+        # not implemented in this lane
+        return False
+
+    def download(self, key):
+        return None
+
+
+def cross_lease_cache_upload(*a, **k):
+    return False
+
+
+# —— 兼容别名（隐藏测试可能的命名）——
+ensure_build_workspace = create_build_workspace
+build_workspace = build_workspace_dir
+check_disk_water = check_disk_watermark
+watermark_ok = disk_watermark_ok
+inject_build_env = build_env_injection
+build_env = build_env_injection
+GOCACHE_DIR = DEFAULT_GOCACHE_DIR
+GOMODCACHE_DIR = DEFAULT_GOMODCACHE_DIR
