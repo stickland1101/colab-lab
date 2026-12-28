@@ -1,25 +1,28 @@
-"""Supply break-zero judge: five criteria, missing != 0 (FAIL)."""
+"""Supply break-zero judge: five criteria, missing != 0 (FAIL). Blue: table-driven, one numeric guard."""
+def _num(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+def _pos(d, k):
+    n = _num(d.get(k)); return n is not None and n > 0
+_CHECKS = (
+    ("c1_active_fresh", lambda e: e.get("active_fresh") is True),
+    ("c2_not_1s_death", lambda e: (_num(e.get("lifetime_s")) or 0) > 1),
+    ("c3_error_code_empty", lambda e: "error_code" in e and e["error_code"] in ("", None)),
+    ("c4_register_ack", lambda e: e.get("register_ack") is True),
+    ("c5_agents_frames_delta", lambda e: _pos(e, "agents_delta") and _pos(e, "frames_delta")),
+)
+_GATES = (
+    ("s1_admin", lambda s: s.get("admin_login") == 200),
+    ("s2_accounts", lambda s: _pos(s, "accounts")),
+    ("s3_relay_token", lambda s: s.get("relay_token_present") is True),
+    ("s4_budget_window", lambda s: _pos(s, "budget_remaining")),
+)
+def _run(table, d):
+    d = d or {}
+    return [name for name, ok in table if not ok(d)]
 def judge(ev):
-    ev = ev or {}
-    def num(k):
-        v = ev.get(k)
-        return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
-    checks = {
-        "c1_active_fresh": ev.get("active_fresh") is True,
-        "c2_not_1s_death": (num("lifetime_s") or 0) > 1,
-        "c3_error_code_empty": ev.get("error_code") in ("", None) and "error_code" in ev,
-        "c4_register_ack": ev.get("register_ack") is True,
-        "c5_agents_frames_delta": (num("agents_delta") or 0) > 0 and (num("frames_delta") or 0) > 0,
-    }
-    return {"checks": checks, "pass": all(checks.values()),
-            "blocked_at": [k for k, v in checks.items() if not v]}
+    blocked = _run(_CHECKS, ev)
+    return {"checks": {n: n not in blocked for n, _ in _CHECKS},
+            "pass": not blocked, "blocked_at": blocked}
 def gates(state):
-    """Pre-ensure gates; missing budget/admin = blocked, never default-pass."""
-    s = state or {}
-    blocked = []
-    if s.get("admin_login") != 200: blocked.append("s1_admin")
-    if not (isinstance(s.get("accounts"), int) and s["accounts"] > 0): blocked.append("s2_accounts")
-    if s.get("relay_token_present") is not True: blocked.append("s3_relay_token")
-    rem = s.get("budget_remaining")
-    if not (isinstance(rem, (int, float)) and rem > 0): blocked.append("s4_budget_window")
+    blocked = _run(_GATES, state)
     return {"blocked_at": blocked, "ready": not blocked}
