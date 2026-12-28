@@ -1,0 +1,11 @@
+name: green-gate
+on: {push: {branches: ["feat/plan-supply-colab-20261229"]}}
+jobs:
+  green-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - name: supply judge tests (integration+regression)
+        run: python3 -m unittest tests.test_supply_judge -v
