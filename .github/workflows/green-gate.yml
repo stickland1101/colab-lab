@@ -8,4 +8,26 @@ jobs:
       - uses: actions/setup-python@v5
         with: {python-version: "3.12"}
       - name: supply judge tests (integration+regression)
-        run: python3 -m unittest tests.test_supply_judge -v
+        id: tests
+        run: |
+          set +e
+          python3 -m unittest tests.test_supply_judge -v
+          echo "rc=$?" >> "$GITHUB_OUTPUT"
+      - name: ci envelope
+        if: always()
+        env: {TEST_RC: "${{ steps.tests.outputs.rc }}"}
+        run: |
+          python3 - <<'EOF'
+          import json,os
+          rc=int(os.environ.get("TEST_RC") or 1)
+          ok=rc==0
+          env={"ok":ok,"verdict":"OK" if ok else "FAIL","head_sha":os.environ["GITHUB_SHA"],"run_id":int(os.environ["GITHUB_RUN_ID"]),"test_rc":{"supply_judge":rc}}
+          open("ci-envelope.json","w").write(json.dumps(env))
+          print(f"VERDICT={env['verdict']} ok={str(ok).lower()}")
+          EOF
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: ci-envelope, path: ci-envelope.json}
+      - name: fail if tests failed
+        if: steps.tests.outputs.rc != '0'
+        run: exit 1
