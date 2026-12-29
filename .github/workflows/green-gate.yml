@@ -1,0 +1,47 @@
+# 绿门 (colab-lab Python 适配: 无 go.mod, 跑变更的 Python 测, 结果入 ci-envelope.json)
+name: green-gate
+on:
+  push:
+    branches: ["feat/**", "ci/**", "fix/**", "beta"]
+  pull_request:
+    branches: [main, beta]
+permissions: {contents: read}
+concurrency:
+  group: green-gate-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  green-gate:
+    name: python-test-diff
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with: {fetch-depth: 0}
+      - name: python tests (changed)
+        run: |
+          python3 - <<'PY'
+          import subprocess, json, os, sys
+          base = os.environ.get("BASE_SHA") or "origin/beta"
+          diff = subprocess.run(["git","diff","--name-only","origin/beta...HEAD"],capture_output=True,text=True).stdout.splitlines()
+          tests = [f for f in diff if f.endswith(".py") and ("test_" in f.split("/")[-1] or f.endswith("_test.py"))]
+          results=[]
+          for f in tests:
+              r=subprocess.run(["python3",f],capture_output=True,text=True,timeout=300)
+              print(f, r.returncode); print(r.stdout[-2000:]); print(r.stderr[-2000:])
+              results.append({"file":f,"rc":r.returncode})
+          env={"schema_version":2,"base_sha":base,"head_sha":os.environ.get("GITHUB_SHA"),
+               "python_tests":results,
+               "ci":{"provider":"github-actions","run_id":os.environ.get("GITHUB_RUN_ID"),
+                     "repo":os.environ.get("GITHUB_REPOSITORY"),"head_sha":os.environ.get("GITHUB_SHA")}}
+          open("ci-envelope.json","w").write(json.dumps(env,ensure_ascii=False,indent=1))
+          sys.exit(0 if results and all(t["rc"]==0 for t in results) else 1)
+          PY
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || (github.event_name == 'push' && github.event.before != '0000000000000000000000000000000000000000' && github.event.before) || 'origin/beta' }}
+      - name: upload ci-envelope
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ci-envelope-${{ github.sha }}
+          path: ci-envelope.json
+          if-no-files-found: warn
